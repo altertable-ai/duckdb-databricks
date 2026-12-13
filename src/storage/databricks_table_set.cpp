@@ -5,6 +5,7 @@
 #include "databricks_utils.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "storage/databricks_catalog.hpp"
@@ -21,7 +22,50 @@ struct TableDefinition {
 	string table_type;
 	string comment;
 	vector<DatabricksColumn> columns;
+	//! information_schema.columns listed a column without a type
+	bool untyped_column = false;
 };
+
+//! Unity Catalog lists no information_schema.columns rows for some views, for example one with a VOID column.
+//! DESCRIBE TABLE still returns their columns. The columns come first, then an empty or '#' row may start the
+//! partition and detail sections.
+static void DescribeColumns(ClientContext &context, DatabricksCatalog &dbx_catalog, const string &catalog_name,
+                            const string &schema_name, TableDefinition &definition) {
+	auto session = dbx_catalog.GetSession();
+	auto sql = "DESCRIBE TABLE " + DatabricksQualifiedName(catalog_name, schema_name, definition.name);
+	DatabricksStatementResult rows;
+	try {
+		rows = session->Execute(context, DatabricksStatementMode::SMALL, sql, catalog_name, schema_name, {});
+	} catch (const InterruptException &) {
+		throw;
+	} catch (const std::exception &) {
+		// One table that cannot be described must not fail the whole schema; it keeps what was listed
+		return;
+	}
+	vector<DatabricksColumn> columns;
+	for (idx_t row = 0; row < rows.rows.size(); row++) {
+		auto column_name = session->Cell(rows, row, "col_name");
+		if (!column_name || column_name->empty() || (*column_name)[0] == '#') {
+			break;
+		}
+		auto type_text = session->Cell(rows, row, "data_type");
+		if (!type_text) {
+			continue;
+		}
+		DatabricksColumn column;
+		column.name = *column_name;
+		column.type_text = *type_text;
+		column.type = DatabricksTypes::Parse(column.type_text);
+		auto comment = session->Cell(rows, row, "comment");
+		if (comment) {
+			column.comment = *comment;
+		}
+		columns.push_back(std::move(column));
+	}
+	if (!columns.empty()) {
+		definition.columns = std::move(columns);
+	}
+}
 
 void DatabricksTableSet::LoadEntries(ClientContext &context) {
 	auto &dbx_catalog = catalog.Cast<DatabricksCatalog>();
@@ -59,6 +103,9 @@ void DatabricksTableSet::LoadEntries(ClientContext &context) {
 		auto column_name = dbx_catalog.GetSession()->Cell(rows, row, "column_name");
 		auto type_text = dbx_catalog.GetSession()->Cell(rows, row, "full_data_type");
 		if (!column_name || !type_text) {
+			if (column_name) {
+				definitions[found->second].untyped_column = true;
+			}
 			continue;
 		}
 		DatabricksColumn column;
@@ -78,6 +125,9 @@ void DatabricksTableSet::LoadEntries(ClientContext &context) {
 		definitions[found->second].columns.push_back(std::move(column));
 	}
 	for (auto &definition : definitions) {
+		if (definition.columns.empty() || definition.untyped_column) {
+			DescribeColumns(context, dbx_catalog, catalog_name, schema.name.GetIdentifierName(), definition);
+		}
 		CreateTableInfo info(schema, Identifier(definition.name));
 		if (!definition.comment.empty()) {
 			info.comment = Value(definition.comment);

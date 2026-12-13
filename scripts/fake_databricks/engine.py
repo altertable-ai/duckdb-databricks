@@ -291,6 +291,12 @@ def apply_statement(sql):
 def metadata_result(sql, parameters):
     params = {item.get("name"): item.get("value") for item in parameters}
     lower = sql.lower()
+    if lower.startswith("describe table"):
+        located = qualified_table(sql)
+        table = state.STATE.tables.get(located) if located and located[1] else None
+        rows = [[name, type_text.lower(), None] for name, type_text, _nullable, _default in table["columns"]] if table else []
+        rows += [["", "", ""], ["# Detailed Table Information", "", ""], ["Catalog", "main", ""]]
+        return json_table([("col_name", "STRING"), ("data_type", "STRING"), ("comment", "STRING")], rows)
     if "information_schema.catalogs" in lower:
         catalog = params.get("catalog", "")
         rows = [[catalog]] if catalog == "main" else []
@@ -317,7 +323,12 @@ def metadata_result(sql, parameters):
             )
         for (table_schema, table_name), table in state.STATE.tables.items():
             if table_schema == schema:
-                definitions.append((table_name, "TABLE", None, table["columns"]))
+                columns = table["columns"]
+                if table.get("listing") == "none":
+                    columns = []
+                elif table.get("listing") == "untyped":
+                    columns = [(name, None, nullable, default) for name, _type, nullable, default in columns]
+                definitions.append((table_name, "VIEW" if table.get("listing") else "TABLE", None, columns))
         rows = []
         for table_name, table_type, table_comment, columns in definitions:
             if not columns:
