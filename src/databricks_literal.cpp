@@ -9,17 +9,8 @@
 #include "duckdb/common/types/value.hpp"
 
 #include <cmath>
-#include <limits>
-#include <sstream>
 
 namespace duckdb {
-
-static string FloatText(double value, int precision) {
-	std::ostringstream out;
-	out.precision(precision);
-	out << value;
-	return out.str();
-}
 
 string DatabricksLiteral::TypeName(const LogicalType &type) {
 	if (type.IsJSONType()) {
@@ -64,8 +55,9 @@ string DatabricksLiteral::TypeName(const LogicalType &type) {
 	case LogicalTypeId::INTERVAL:
 		return "INTERVAL DAY TO SECOND";
 	case LogicalTypeId::LIST:
-	case LogicalTypeId::ARRAY:
 		return "ARRAY<" + TypeName(ListType::GetChildType(type)) + ">";
+	case LogicalTypeId::ARRAY:
+		return "ARRAY<" + TypeName(ArrayType::GetChildType(type)) + ">";
 	case LogicalTypeId::MAP:
 		return "MAP<" + TypeName(MapType::KeyType(type)) + ", " + TypeName(MapType::ValueType(type)) + ">";
 	case LogicalTypeId::TUPLE:
@@ -83,17 +75,15 @@ string DatabricksLiteral::TypeName(const LogicalType &type) {
 	}
 }
 
-static string RenderFloat(const Value &value, bool as_float) {
-	auto number = as_float ? static_cast<double>(FloatValue::Get(value)) : DoubleValue::Get(value);
-	auto function = as_float ? "float" : "double";
+//! function is float or double, which also name the type's NaN and Infinity casts
+static string RenderFloat(const Value &value, double number, const string &function, const string &suffix) {
 	if (std::isnan(number)) {
-		return string(function) + "('NaN')";
+		return function + "('NaN')";
 	}
 	if (std::isinf(number)) {
-		return string(function) + (number < 0 ? "('-Infinity')" : "('Infinity')");
+		return function + (number < 0 ? "('-Infinity')" : "('Infinity')");
 	}
-	auto precision = as_float ? std::numeric_limits<float>::max_digits10 : std::numeric_limits<double>::max_digits10;
-	return FloatText(number, precision) + (as_float ? "F" : "D");
+	return value.ToString() + suffix;
 }
 
 static string RenderInterval(interval_t interval) {
@@ -129,8 +119,8 @@ static string RenderBlob(const string &bytes) {
 	hex.resize(bytes.size() * 2);
 	for (idx_t i = 0; i < bytes.size(); i++) {
 		auto byte = static_cast<unsigned char>(bytes[i]);
-		hex[i * 2] = HEX[byte >> 4];
-		hex[i * 2 + 1] = HEX[byte & 0x0F];
+		hex[i * 2] = HEX[byte / 16];
+		hex[i * 2 + 1] = HEX[byte % 16];
 	}
 	return "X'" + hex + "'";
 }
@@ -161,9 +151,9 @@ string DatabricksLiteral::Render(const Value &value) {
 	case LogicalTypeId::DECIMAL:
 		return value.ToString() + "BD";
 	case LogicalTypeId::FLOAT:
-		return RenderFloat(value, true);
+		return RenderFloat(value, FloatValue::Get(value), "float", "F");
 	case LogicalTypeId::DOUBLE:
-		return RenderFloat(value, false);
+		return RenderFloat(value, DoubleValue::Get(value), "double", "D");
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::ENUM:
 	case LogicalTypeId::UUID:

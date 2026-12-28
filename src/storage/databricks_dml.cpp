@@ -6,22 +6,19 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
-#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "storage/databricks_catalog.hpp"
 #include "storage/databricks_table_entry.hpp"
 
 namespace duckdb {
 
-DatabricksDml::DatabricksDml(PhysicalPlan &physical_plan, LogicalOperator &op, string catalog_name_p, string schema_p,
-                             string sql_p)
-    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1),
-      catalog_name(std::move(catalog_name_p)), schema_name(std::move(schema_p)), sql(std::move(sql_p)) {
+DatabricksDml::DatabricksDml(PhysicalPlan &physical_plan, LogicalOperator &op, DatabricksCatalog &catalog,
+                             Identifier schema_p, string sql_p)
+    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1), catalog(catalog),
+      schema(std::move(schema_p)), sql(std::move(sql_p)) {
 }
 
 [[noreturn]] static void RejectDml(const string &what) {
@@ -29,66 +26,37 @@ DatabricksDml::DatabricksDml(PhysicalPlan &physical_plan, LogicalOperator &op, s
 	                              what);
 }
 
-struct DmlTarget {
-	LogicalGet *get = nullptr;
-	vector<reference<Expression>> filters;
-};
-
-static void CollectTarget(LogicalOperator &op, DmlTarget &target) {
-	switch (op.type) {
-	case LogicalOperatorType::LOGICAL_GET:
-		if (target.get) {
-			RejectDml("Joins");
-		}
-		target.get = &op.Cast<LogicalGet>();
-		return;
-	case LogicalOperatorType::LOGICAL_FILTER:
-		for (auto &expr : op.expressions) {
-			target.filters.push_back(*expr);
-		}
-		if (op.children.size() != 1) {
-			RejectDml("Joins");
-		}
-		CollectTarget(*op.children[0], target);
-		return;
-	default:
-		RejectDml("Joins (USING or UPDATE FROM)");
-	}
-}
-
-static string WhereSql(LogicalGet &get, const vector<DatabricksColumn> &columns,
-                       const vector<reference<Expression>> &filters) {
-	vector<string> predicates;
-	if (get.table_filters.HasFilters()) {
+//! Follows the filters below an UPDATE or DELETE to the scan of its target, and collects their predicates.
+static LogicalGet &FindTarget(LogicalOperator &op, vector<string> &predicates) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		auto &bind_data = get.bind_data->Cast<DatabricksScanBindData>();
 		vector<column_t> column_ids;
 		for (auto &column_index : get.GetColumnIds()) {
 			column_ids.push_back(column_index.GetPrimaryIndex());
 		}
-		try {
-			auto pushed = DatabricksExpressions::TransformFilters(column_ids, &get.table_filters, columns);
-			if (!pushed.empty()) {
-				predicates.push_back(pushed);
-			}
-		} catch (const NotImplementedException &) {
-			RejectDml("This WHERE clause");
-		}
-	}
-	for (auto &filter : filters) {
-		predicates.push_back(DatabricksExpressions::TranslateDml(get, filter.get()));
-	}
-	if (get.bind_data) {
-		auto &bind_data = get.bind_data->Cast<DatabricksScanBindData>();
+		predicates = DatabricksExpressions::TranslateTableFilters(column_ids, &get.table_filters, bind_data.columns);
 		if (!bind_data.extra_filter.empty()) {
 			predicates.push_back(bind_data.extra_filter);
 		}
+		return get;
 	}
-	if (predicates.empty()) {
-		return string();
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+		RejectDml("A join or subquery");
 	}
-	return " WHERE " + StringUtil::Join(predicates, " AND ");
+	auto &input = *op.children[0];
+	auto &get = FindTarget(input, predicates);
+	for (auto &expr : op.expressions) {
+		predicates.push_back(DatabricksExpressions::TranslateDml(input, get, *expr));
+	}
+	return get;
 }
 
-static string QualifiedTable(const DatabricksTableEntry &table) {
+static string WhereSql(const vector<string> &predicates) {
+	return predicates.empty() ? string() : " WHERE " + StringUtil::Join(predicates, " AND ");
+}
+
+static string QualifiedTable(const TableCatalogEntry &table) {
 	auto &catalog = table.catalog.Cast<DatabricksCatalog>();
 	return DatabricksQualifiedName(catalog.GetConfig().catalog, table.schema.name, table.name);
 }
@@ -97,16 +65,12 @@ string DatabricksDml::DeleteSql(LogicalDelete &op) {
 	if (op.return_chunk) {
 		RejectDml("RETURNING");
 	}
-	if (op.children.size() != 1) {
-		RejectDml("DELETE");
+	if (op.children[0]->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT) {
+		return string();
 	}
-	DmlTarget target;
-	CollectTarget(*op.children[0], target);
-	if (!target.get || !target.get->GetTable()) {
-		RejectDml("DELETE");
-	}
-	auto &table = target.get->GetTable()->Cast<DatabricksTableEntry>();
-	return "DELETE FROM " + QualifiedTable(table) + WhereSql(*target.get, table.GetDatabricksColumns(), target.filters);
+	vector<string> predicates;
+	FindTarget(*op.children[0], predicates);
+	return "DELETE FROM " + QualifiedTable(op.table) + WhereSql(predicates);
 }
 
 //! SET col = DEFAULT is bound as a reference to the column's bound default. User values carry the alias set by
@@ -118,10 +82,6 @@ static bool IsSetDefault(const LogicalUpdate &op, idx_t index, const Expression 
 	if (expr.GetAlias() == DatabricksTableEntry::USER_ASSIGNMENT_ALIAS) {
 		return false;
 	}
-	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF &&
-	    expr.GetExpressionClass() != ExpressionClass::BOUND_REF) {
-		return false;
-	}
 	auto storage_index = op.columns[index].index;
 	return storage_index < op.bound_defaults.size() && op.bound_defaults[storage_index] &&
 	       value.Equals(*op.bound_defaults[storage_index]);
@@ -131,61 +91,44 @@ string DatabricksDml::UpdateSql(LogicalUpdate &op) {
 	if (op.return_chunk) {
 		RejectDml("RETURNING");
 	}
-	if (op.children.size() != 1 || op.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
-		RejectDml("UPDATE");
+	auto &projection = *op.children[0];
+	if (projection.type == LogicalOperatorType::LOGICAL_EMPTY_RESULT ||
+	    (projection.type == LogicalOperatorType::LOGICAL_PROJECTION &&
+	     projection.children[0]->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT)) {
+		return string();
 	}
-	auto &projection = op.children[0]->Cast<LogicalProjection>();
-	if (projection.children.size() != 1) {
-		RejectDml("UPDATE");
+	if (projection.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		RejectDml("This UPDATE");
 	}
-	DmlTarget target;
-	CollectTarget(*projection.children[0], target);
-	if (!target.get || !target.get->GetTable()) {
-		RejectDml("UPDATE");
-	}
-	if (op.columns.size() != op.expressions.size() || op.columns.empty()) {
-		RejectDml("UPDATE");
-	}
-	auto &table = target.get->GetTable()->Cast<DatabricksTableEntry>();
+	auto &input = *projection.children[0];
+	vector<string> predicates;
+	auto &get = FindTarget(input, predicates);
 	vector<string> assignments;
 	for (idx_t i = 0; i < op.columns.size(); i++) {
 		auto &expr = *op.expressions[i];
-		const Expression *value = &expr;
-		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			auto &column_ref = expr.Cast<BoundColumnRefExpression>();
-			if (column_ref.Binding().table_index != projection.table_index ||
-			    column_ref.Binding().column_index >= projection.expressions.size()) {
-				RejectDml("UPDATE");
-			}
-			value = projection.expressions[column_ref.Binding().column_index].get();
-		} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
-			auto &reference = expr.Cast<BoundReferenceExpression>();
-			if (reference.Index() >= projection.expressions.size()) {
-				RejectDml("UPDATE");
-			}
-			value = projection.expressions[reference.Index()].get();
+		reference<const Expression> value = expr;
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			value = *projection.expressions[expr.Cast<BoundReferenceExpression>().Index()];
 		}
-		string rendered = "DEFAULT";
-		if (!IsSetDefault(op, i, expr, *value)) {
-			rendered = DatabricksExpressions::TranslateDml(*target.get, *value);
-		}
-		auto &column = table.GetColumns().GetColumn(op.columns[i]);
-		assignments.push_back(DatabricksQuoteIdentifier(column.Name()) + " = " + rendered);
+		auto sql = IsSetDefault(op, i, expr, value.get())
+		               ? "DEFAULT"
+		               : DatabricksExpressions::TranslateDml(input, get, value.get());
+		assignments.push_back(DatabricksQuoteIdentifier(op.table.GetColumns().GetColumn(op.columns[i]).Name()) + " = " +
+		                      sql);
 	}
-	return "UPDATE " + QualifiedTable(table) + " SET " + StringUtil::Join(assignments, ", ") +
-	       WhereSql(*target.get, table.GetDatabricksColumns(), target.filters);
+	return "UPDATE " + QualifiedTable(op.table) + " SET " + StringUtil::Join(assignments, ", ") + WhereSql(predicates);
 }
 
 SourceResultType DatabricksDml::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
-                                                OperatorSourceInput &input) const {
-	(void)input;
-	auto &catalog = DatabricksCatalog::GetAttachedDatabase(context.client, catalog_name, "DML");
-	auto result = catalog.ExecuteWrite(context.client, sql, schema_name);
-	idx_t affected = 0;
-	if (result.num_affected_rows.IsValid()) {
-		affected = result.num_affected_rows.GetIndex();
+                                                OperatorSourceInput &) const {
+	Value affected = Value::BIGINT(0);
+	if (!sql.empty()) {
+		auto result = catalog.ExecuteWrite(context.client, sql, schema.GetIdentifierName());
+		if (!result.rows.empty() && StringUtil::CIEquals(result.columns[0].name, "num_affected_rows")) {
+			affected = Value(result.rows[0][0].value_or("0")).DefaultCastAs(LogicalType::BIGINT);
+		}
 	}
-	chunk.data[0].Append(Value::BIGINT(NumericCast<int64_t>(affected)));
+	chunk.data[0].Append(affected);
 	return SourceResultType::FINISHED;
 }
 

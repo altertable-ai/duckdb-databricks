@@ -1,6 +1,5 @@
 #pragma once
 
-#include "duckdb/common/index_vector.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
@@ -11,28 +10,27 @@ class LogicalInsert;
 struct CreateTableInfo;
 
 struct DatabricksInsertColumn {
-	string name;
+	Identifier name;
+	//! Position in the rows the source operator produces
 	idx_t source_index;
 };
 
+//! INSERT, or CREATE TABLE AS when create_info is set. Sends one INSERT ... VALUES statement per batch.
 class DatabricksInsert : public PhysicalOperator {
 public:
-	DatabricksInsert(PhysicalPlan &physical_plan, LogicalOperator &op, DatabricksTableEntry &table,
-	                 vector<DatabricksInsertColumn> columns);
-	DatabricksInsert(PhysicalPlan &physical_plan, LogicalOperator &op, DatabricksCatalog &catalog, const string &schema,
-	                 unique_ptr<CreateTableInfo> create_info);
+	DatabricksInsert(PhysicalPlan &physical_plan, LogicalOperator &op, DatabricksCatalog &catalog, Identifier schema,
+	                 Identifier table, vector<DatabricksInsertColumn> columns,
+	                 unique_ptr<CreateTableInfo> create_info = nullptr);
 
-	static vector<DatabricksInsertColumn> GetInsertColumns(DatabricksTableEntry &table,
-	                                                       const physical_index_vector_t<idx_t> &column_index_map);
-	//! Listed columns of an INSERT. The input has every physical column; omitted ones have no bound default.
-	static vector<DatabricksInsertColumn> GetInsertColumns(DatabricksTableEntry &table, const LogicalInsert &op);
+	//! The columns an INSERT lists. The others are left out of the statement, so the warehouse fills in their default.
+	static vector<DatabricksInsertColumn> GetInsertColumns(const LogicalInsert &op);
 
-	string catalog_name;
-	string schema_name;
-	string table_name;
+	DatabricksCatalog &catalog;
+	Identifier schema;
+	Identifier table;
 	vector<DatabricksInsertColumn> columns;
-	string insert_prefix;
 	unique_ptr<CreateTableInfo> create_info;
+	string insert_prefix;
 
 public:
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,

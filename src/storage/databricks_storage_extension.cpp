@@ -3,7 +3,6 @@
 #include "databricks_secrets.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/main/attached_database.hpp"
-#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "storage/databricks_catalog.hpp"
@@ -11,17 +10,15 @@
 
 namespace duckdb {
 
-static unique_ptr<Catalog> DatabricksAttach(optional_ptr<StorageExtensionInfo> storage_info, ClientContext &context,
-                                            AttachedDatabase &db, const string &name, AttachInfo &info,
+static unique_ptr<Catalog> DatabricksAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
+                                            AttachedDatabase &db, const string &, AttachInfo &info,
                                             AttachOptions &attach_options) {
-	(void)storage_info;
-	(void)name;
 	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
 		throw PermissionException("Attaching Databricks databases is disabled through configuration");
 	}
 	string secret_name;
 	string warehouse_id;
-	DatabricksAttachOptions options;
+	string default_schema;
 	for (auto &entry : attach_options.options) {
 		auto key = StringUtil::Lower(entry.first);
 		if (key == "secret") {
@@ -29,26 +26,23 @@ static unique_ptr<Catalog> DatabricksAttach(optional_ptr<StorageExtensionInfo> s
 		} else if (key == "warehouse_id") {
 			warehouse_id = entry.second.ToString();
 		} else if (key == "schema") {
-			options.schema = entry.second.ToString();
-			if (options.schema.empty()) {
+			default_schema = entry.second.ToString();
+			if (default_schema.empty()) {
 				throw BinderException("SCHEMA must name a Databricks schema");
 			}
 		} else {
 			throw BinderException("Unrecognized option for Databricks attach: %s", entry.first);
 		}
 	}
-	DatabricksConfig config;
-	auto secret_entry = DatabricksSecrets::GetSecretEntry(context, secret_name);
-	if (secret_entry) {
-		DatabricksSecrets::ApplySecret(*secret_entry, config);
-	}
+	auto config = DatabricksSecrets::Load(context, secret_name);
 	if (!warehouse_id.empty()) {
 		config.warehouse_id = warehouse_id;
 	}
 	if (!info.path.empty()) {
 		config.catalog = info.path;
 	}
-	return make_uniq<DatabricksCatalog>(db, std::move(config), options, context);
+	config.ValidateAttach();
+	return make_uniq<DatabricksCatalog>(db, std::move(config), std::move(default_schema), context);
 }
 
 static unique_ptr<TransactionManager> DatabricksCreateTransactionManager(optional_ptr<StorageExtensionInfo>,

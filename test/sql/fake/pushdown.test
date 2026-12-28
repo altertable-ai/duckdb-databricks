@@ -23,7 +23,7 @@ SELECT id FROM db.orders WHERE region = 'east';
 1
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, e'`region` = \'east\'');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, e'`region` = \'east\'');
 ----
 true
 
@@ -34,7 +34,7 @@ SELECT id FROM db.orders WHERE id IN (1, 3) ORDER BY id;
 3
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, '`id` IN (1, 3)');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, '`id` IN (1, 3)');
 ----
 true
 
@@ -44,7 +44,7 @@ SELECT id FROM db.orders WHERE region IS NULL;
 3
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, '`region` IS NULL');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, '`region` IS NULL');
 ----
 true
 
@@ -60,7 +60,7 @@ SELECT id FROM db.orders ORDER BY id LIMIT 1;
 1
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, 'ORDER BY `id` ASC NULLS LAST') AND contains(statement, 'LIMIT 1');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'ORDER BY `id` ASC NULLS LAST') AND contains(statement, 'LIMIT 1');
 ----
 true
 
@@ -70,7 +70,7 @@ SELECT amount FROM db.orders WHERE note IS NULL;
 20.00
 
 query I
-SELECT count(*) = 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, '`note` IS NULL');
+SELECT count(*) = 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, '`note` IS NULL');
 ----
 true
 
@@ -81,7 +81,7 @@ statement ok
 SELECT amount FROM db.orders WHERE region = 'west';
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, '`amount`') AND contains(statement, '`region`') AND NOT contains(statement, 'WHERE');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, '`amount`') AND contains(statement, '`region`') AND NOT contains(statement, 'WHERE');
 ----
 true
 
@@ -92,12 +92,12 @@ statement ok
 SELECT id FROM db.orders ORDER BY region LIMIT 1;
 
 query I
-SELECT count(*) = 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, 'ORDER BY `region`');
+SELECT count(*) = 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'ORDER BY `region`');
 ----
 true
 
 query I
-SELECT count(*) FROM databricks_query('db', 'SELECT `id` FROM `main`.`sales`.`orders` __multi__');
+SELECT count(*) FROM databricks_query('db', 'SELECT `id` FROM `main`.`sales`.`orders`');
 ----
 3
 
@@ -113,9 +113,64 @@ SELECT count(*) FROM db.orders WHERE region LIKE 'a\%';
 0
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, e'LIKE \'a\\\\\\\\%\' ESCAPE');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, e'LIKE \'a\\\\\\\\%\' ESCAPE');
 ----
 true
 
 statement ok
 SET disabled_optimizers='';
+
+# dbx_order_pushdown is still off, and covers LIMIT
+statement ok
+SELECT id FROM db.orders LIMIT 2;
+
+query I
+SELECT count(*) FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'LIMIT 2');
+----
+0
+
+statement ok
+SET dbx_order_pushdown=true;
+
+query I
+SELECT count(*) FROM (SELECT id FROM db.orders LIMIT 2 OFFSET 2);
+----
+1
+
+query I
+SELECT count(*) FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'LIMIT 2 OFFSET 2');
+----
+1
+
+# DuckDB checks the filter on note, so the LIMIT has to stay above it
+query I
+SELECT id FROM db.orders WHERE note IS NULL LIMIT 1;
+----
+2
+
+query II
+SELECT id, amount FROM db.orders ORDER BY amount DESC NULLS LAST, id LIMIT 2;
+----
+2	20.00
+1	10.50
+
+query I
+SELECT id FROM db.orders WHERE (region = 'east' OR id = 3) AND NOT (id = 1 AND region IS NULL) ORDER BY id;
+----
+1
+3
+
+query I
+SELECT o.id FROM db.orders o JOIN (VALUES (2), (9)) v(id) ON o.id = v.id;
+----
+2
+
+query II
+EXPLAIN SELECT id FROM db.orders ORDER BY region LIMIT 2;
+----
+physical_plan	<REGEX>:.*Pushed Down.*ORDER BY.*LIMIT 2.*
+
+query II
+EXPLAIN ANALYZE SELECT id FROM db.orders WHERE region = 'west';
+----
+analyzed_plan	<REGEX>:.*SQL.*SELECT.*WHERE.*

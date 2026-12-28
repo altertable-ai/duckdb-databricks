@@ -1,460 +1,196 @@
 #!/usr/bin/env python3
-"""Scriptable stand-in for the Databricks SQL Statement Execution API.
+"""Stand-in for the Databricks SQL Statement Execution API.
 
-Records every statement. Tests read the log back with databricks_query(db, '__recorded__').
-SQL text selects a behavior: __pending__, __fail__, __429__, __503__, __401__, __expire__,
-__403__, __multi__, __slow__, __recorded__, __stats__.
+`SELECT statement FROM recorded` lists every statement received, and `SELECT * FROM stats` counts other requests.
+A marker in a comment of the statement changes how the server behaves:
+
+  __pending__   the result is ready on the second poll
+  __slow__      the result is never ready
+  __429__       the first submit is rejected with 429. __503__ and __401__ do the same with their status.
+  __drop__      the first submit runs, but its connection closes without a response
+  __expired__   the first link to each chunk is past its expiration and does not work
+  __403__       the first link to each chunk is rejected
 """
 
+import itertools
 import json
 import re
 import threading
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
-import state
-from engine import apply_query, apply_statement, json_table, metadata_result, qualified_table
+from warehouse import Warehouse
 
-HOST = "127.0.0.1"
+# Small enough that most results have several chunks
+CHUNK_ROWS = 2
+LINK_HEADER = ("X-Databricks-Test", "1")
+ARROW_TYPES = {"INT": pa.int32(), "BIGINT": pa.int64(), "DOUBLE": pa.float64(), "STRING": pa.string()}
 
-def arrow_stream(table):
+
+def arrow_type(type_text):
+    decimal = re.fullmatch(r"DECIMAL\((\d+),\s*(\d+)\)", type_text)
+    if decimal:
+        return pa.decimal128(int(decimal[1]), int(decimal[2]))
+    return pa.string() if type_text == "VARIANT" else ARROW_TYPES[type_text]
+
+
+def arrow_stream(columns, rows):
+    schema = pa.schema([(name, arrow_type(type_text)) for name, type_text in columns])
+    arrays = [pa.array([row[i] for row in rows], type=field.type) for i, field in enumerate(schema)]
     sink = pa.BufferOutputStream()
-    with ipc.new_stream(sink, table.schema) as writer:
-        writer.write_table(table)
+    with ipc.new_stream(sink, schema) as writer:
+        writer.write_batch(pa.record_batch(arrays, schema=schema))
     return sink.getvalue().to_pybytes()
 
 
-def column_array(name, rows):
-    if name == "const1":
-        return pa.array([1] * len(rows), type=pa.int32()), "v"
-    if name == "null_bigint":
-        return pa.array([None] * len(rows), type=pa.int64()), "rowid"
-    if name == "null_int":
-        return pa.array([None] * len(rows), type=pa.int32()), "void"
-    if name == "id":
-        return pa.array([row["id"] for row in rows], type=pa.int32()), "id"
-    if name == "region":
-        return pa.array([row["region"] for row in rows], type=pa.string()), "region"
-    if name == "amount":
-        return pa.array([row["amount"] for row in rows], type=pa.decimal128(10, 2)), "amount"
-    if name == "note":
-        return pa.array([row["note"] for row in rows], type=pa.string()), "note"
-    if name == "statement":
-        return pa.array([row["statement"] for row in rows], type=pa.string()), "statement"
-    if name == "token_requests":
-        return pa.array([row["token_requests"] for row in rows], type=pa.int64()), "token_requests"
-    if name == "http_429":
-        return pa.array([row["http_429"] for row in rows], type=pa.int64()), "http_429"
-    if name == "http_503":
-        return pa.array([row["http_503"] for row in rows], type=pa.int64()), "http_503"
-    if name == "cancels":
-        return pa.array([row["cancels"] for row in rows], type=pa.int64()), "cancels"
-    if name == "n":
-        return pa.array([row["n"] for row in rows], type=pa.int32()), "n"
-    return pa.array([row.get(name) for row in rows], type=pa.string()), name
+class Statement:
+    def __init__(self, statement_id, body):
+        self.id = statement_id
+        self.sql = body["statement"]
+        self.arrow = body["format"] == "ARROW_STREAM"
+        self.polls_left = {"__pending__": 1, "__slow__": float("inf")}.get(self.marker("pending", "slow"), 0)
+        self.state = "SUCCEEDED"
+        self.error = None
+        self.columns = []
+        self.chunks = []
 
+    def marker(self, *names):
+        return next((f"__{name}__" for name in names if f"__{name}__" in self.sql), None)
 
-def table_for(names, rows):
-    arrays = []
-    fields = []
-    for name in names:
-        array, field_name = column_array(name, rows)
-        arrays.append(array)
-        fields.append(field_name)
-    return pa.table(arrays, names=fields)
+    def run(self, warehouse, body):
+        parameters = {item["name"]: item["value"] for item in body.get("parameters", [])}
+        try:
+            self.columns, rows = warehouse.execute(self.sql, body["schema"], parameters)
+            self.chunks = [rows[i : i + CHUNK_ROWS] for i in range(0, len(rows), CHUNK_ROWS)]
+        except Exception as error:
+            self.state = "FAILED"
+            self.error = {"error_code": "TEST_ERROR", "message": str(error)}
 
-
-def parse_select(sql):
-    upper = sql.upper()
-    from_orders = ".`ORDERS`" in upper or "`ORDERS`" in upper
-    start = upper.find("SELECT")
-    frm = upper.find(" FROM ")
-    if start < 0 or frm < 0:
-        return ["n"], False
-    select = sql[start + 6 : frm]
-    parts = []
-    depth = 0
-    current = []
-    for ch in select:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        if ch == "," and depth == 0:
-            parts.append("".join(current).strip())
-            current = []
-        else:
-            current.append(ch)
-    if current:
-        parts.append("".join(current).strip())
-    names = []
-    for part in parts:
-        compact = " ".join(part.split()).upper()
-        if compact == "1":
-            names.append("const1")
-        elif "AS BIGINT" in compact:
-            names.append("null_bigint")
-        elif "AS INT" in compact:
-            names.append("null_int")
-        elif part.startswith("`") and "`" in part[1:]:
-            end = part.find("`", 1)
-            names.append(part[1:end].replace("``", "`"))
-        else:
-            names.append("n")
-    if not names:
-        names = ["const1"]
-    return names, from_orders
-
-
-class ServerState:
-    def __init__(self, port):
-        self.port = port
-        self.lock = threading.Lock()
-        self.recorded = []
-        self.statements = {}
-        self.chunks = {}
-        self.token_requests = 0
-        self.http_429 = 0
-        self.http_503 = 0
-        self.cancels = 0
-        self.seen_429 = set()
-        self.seen_503 = set()
-        self.seen_401 = set()
-        self.schemas = {"sales", "default", "information_schema"}
-        self.tables = {}
-
-    def base(self):
-        return f"http://{HOST}:{self.port}"
-
-
-
-def arrow_schema(names):
-    mapping = {
-        "const1": ("INT", "v"),
-        "null_bigint": ("BIGINT", "rowid"),
-        "null_int": ("INT", "void"),
-        "id": ("INT", "id"),
-        "region": ("STRING", "region"),
-        "amount": ("DECIMAL(10,2)", "amount"),
-        "note": ("VARIANT", "note"),
-        "statement": ("STRING", "statement"),
-        "token_requests": ("BIGINT", "token_requests"),
-        "http_429": ("BIGINT", "http_429"),
-        "http_503": ("BIGINT", "http_503"),
-        "cancels": ("BIGINT", "cancels"),
-        "n": ("INT", "n"),
-    }
-    columns = []
-    for index, name in enumerate(names):
-        type_text, field = mapping.get(name, ("STRING", name))
-        columns.append(
-            {"name": field, "type_text": type_text, "type_name": type_text.split("(")[0], "position": index}
-        )
-    return columns
-
-
-def make_links(statement_id, chunk_index, payload, expired=False, forbidden=False):
-    token = uuid.uuid4().hex
-    state.STATE.chunks[token] = {
-        "body": payload,
-        "forbidden_once": forbidden,
-        "require_header": ("X-Databricks-Test", "1") if chunk_index == 0 else None,
-    }
-    return [
-        {
-            "chunk_index": chunk_index,
-            "row_offset": 0,
-            "row_count": 1,
-            "byte_count": len(payload),
-            "external_link": f"{state.STATE.base()}/chunk/{token}",
-            "expiration": "2000-01-01T00:00:00.000Z" if expired else "2099-01-01T00:00:00.000Z",
-            "http_headers": {"X-Databricks-Test": "1"} if chunk_index == 0 else {},
+    def result(self, server, index, link="fresh"):
+        if not self.arrow:
+            rows = [[None if cell is None else str(cell) for cell in row] for row in self.chunks[index]]
+            return {"chunk_index": index, "data_array": rows}
+        return {
+            "external_links": [
+                {
+                    "chunk_index": index,
+                    "external_link": f"http://127.0.0.1:{server.server_port}/chunk/{self.id}/{index}/{link}",
+                    "expiration": "2000-01-01T00:00:00.000Z" if link == "expired" else "2099-01-01T00:00:00.000Z",
+                    "http_headers": dict([LINK_HEADER]),
+                }
+            ]
         }
-    ]
+
+    def response(self, server):
+        if self.state == "SUCCEEDED" and self.polls_left > 0:
+            return {"statement_id": self.id, "status": {"state": "PENDING"}}
+        if self.state != "SUCCEEDED":
+            return {"statement_id": self.id, "status": {"state": self.state, "error": self.error}}
+        columns = [{"name": name, "type_text": type_text} for name, type_text in self.columns]
+        link = {"__expired__": "expired", "__403__": "forbidden"}.get(self.marker("expired", "403"), "fresh")
+        return {
+            "statement_id": self.id,
+            "status": {"state": "SUCCEEDED"},
+            "manifest": {"schema": {"columns": columns}, "total_chunk_count": len(self.chunks)},
+            "result": self.result(server, 0, link) if self.chunks else {},
+        }
 
 
+class Server(ThreadingHTTPServer):
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.lock = threading.Lock()
+        self.warehouse = Warehouse()
+        self.statements = {}
+        self.statement_ids = map(str, itertools.count(1))
+        self.seen = set()
 
-def scan_payloads(sql):
-    if sql.strip() == "__recorded__":
-        rows = [{"statement": text} for text in list(state.STATE.recorded)]
-        return ["statement"], [table_for(["statement"], rows)]
-    if sql.strip() == "__stats__":
-        row = [
-            {
-                "token_requests": state.STATE.token_requests,
-                "http_429": state.STATE.http_429,
-                "http_503": state.STATE.http_503,
-                "cancels": state.STATE.cancels,
-            }
-        ]
-        names = ["token_requests", "http_429", "http_503", "cancels"]
-        return names, [table_for(names, row)]
-    names, from_orders = parse_select(sql)
-    located = qualified_table(sql)
-    if located and located[1] and not (located[0].lower() == "sales" and located[1].lower() == "orders"):
-        table = state.STATE.tables.get(located)
-        rows = apply_query(sql, list(table["rows"]) if table else [])
-        if rows and names == ["const1"]:
-            rows = [{} for _ in rows]
-        return names, ([table_for(names, rows)] if rows else [])
-    source = state.ORDERS if from_orders else [{"n": 1}]
-    if not from_orders and names == ["n"]:
-        rows = source
-    elif not from_orders and names == ["const1"]:
-        rows = [{}]
-    else:
-        rows = source if from_orders else [{}]
-    if from_orders:
-        rows = apply_query(sql, rows)
-    if "__multi__" in sql and len(rows) > 1:
-        return names, [table_for(names, rows[:2]), table_for(names, rows[2:])]
-    return names, [table_for(names, rows)]
-
-
-def succeeded_arrow(statement_id, sql, expired=False, forbidden=False):
-    names, tables = scan_payloads(sql)
-    chunks = []
-    links = []
-    for index, table in enumerate(tables):
-        payload = arrow_stream(table)
-        statement = state.STATE.statements.get(statement_id)
-        if statement is not None:
-            statement.setdefault("payloads", {})[index] = payload
-        chunks.append({"chunk_index": index, "row_offset": 0, "row_count": table.num_rows, "byte_count": len(payload)})
-        if index == 0:
-            links = make_links(statement_id, index, payload, expired=expired, forbidden=forbidden)
-    body = {
-        "statement_id": statement_id,
-        "status": {"state": "SUCCEEDED"},
-        "manifest": {
-            "format": "ARROW_STREAM",
-            "schema": {"column_count": len(names), "columns": arrow_schema(names)},
-            "total_chunk_count": len(tables),
-            "chunks": chunks,
-            "total_row_count": sum(table.num_rows for table in tables),
-            "total_byte_count": sum(chunk["byte_count"] for chunk in chunks),
-        },
-        "result": {"chunk_index": 0, "row_offset": 0, "row_count": chunks[0]["row_count"] if chunks else 0, "external_links": links},
-    }
-    return body
+    def count(self, name):
+        self.warehouse.db.execute(f"UPDATE stats SET {name} = {name} + 1")
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):
-        return
+    def log_message(self, format, *args):
+        pass
 
-    def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        raw = self.rfile.read(length) if length else b""
-        if not raw:
-            return {}
-        return json.loads(raw.decode())
-
-    def handle_one_request(self):
-        try:
-            super().handle_one_request()
-        except Exception as exc:
-            try:
-                self._send(500, {"error_code": "SERVER_ERROR", "message": str(exc)})
-            except Exception:
-                pass
-
-    def _send(self, status, payload, content_type="application/json", extra_headers=None):
-        if isinstance(payload, str):
-            data = payload.encode()
-        elif isinstance(payload, bytes):
-            data = payload
-        else:
-            data = json.dumps(payload).encode()
+    def send(self, status, payload, headers=()):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        for key, value in (extra_headers or {}).items():
-            self.send_header(key, value)
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
 
-    def _authorized(self):
-        header = self.headers.get("Authorization", "")
-        return header.startswith("Bearer ") and len(header) > 7
+    def send_error_code(self, status, error_code):
+        self.send(status, {"error_code": error_code, "message": f"fake {error_code}"}, [("Retry-After", "0")])
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        if parsed.path == "/oidc/v1/token":
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            self.rfile.read(length)
-            with state.STATE.lock:
-                state.STATE.token_requests += 1
-            self._send(200, {"access_token": f"access-{state.STATE.token_requests}", "expires_in": 3600, "token_type": "Bearer"})
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        with self.server.lock:
+            if self.path == "/oidc/v1/token":
+                self.server.count("token_requests")
+                self.send(200, {"access_token": "oauth", "expires_in": 3600})
+            elif not self.headers.get("Authorization", "").startswith("Bearer "):
+                self.send_error_code(401, "UNAUTHORIZED")
+            elif self.path == "/api/2.0/sql/statements":
+                self.submit(json.loads(body))
+            else:
+                statement_id = re.fullmatch(r"/api/2.0/sql/statements/(\d+)/cancel", self.path)[1]
+                self.server.count("cancels")
+                self.server.statements[statement_id].state = "CANCELED"
+                self.send(200, {})
+
+    def submit(self, body):
+        statement = Statement(next(self.server.statement_ids), body)
+        self.server.warehouse.db.execute("INSERT INTO recorded VALUES (?)", (statement.sql,))
+        first = statement.sql not in self.server.seen
+        self.server.seen.add(statement.sql)
+        rejected = statement.marker("429", "503", "401")
+        if first and rejected:
+            self.send_error_code(int(rejected.strip("_")), "REJECTED")
             return
-        if not self._authorized():
-            self._send(401, {"error_code": "UNAUTHORIZED", "message": "missing token"})
+        statement.run(self.server.warehouse, body)
+        self.server.statements[statement.id] = statement
+        if first and statement.marker("drop"):
+            self.close_connection = True
             return
-        if parsed.path == "/api/2.0/sql/statements":
-            body = self._read_json()
-            self._submit(body)
-            return
-        if parsed.path.endswith("/cancel"):
-            statement_id = parsed.path.split("/")[-2]
-            with state.STATE.lock:
-                state.STATE.cancels += 1
-                statement = state.STATE.statements.get(statement_id)
-                if statement:
-                    statement["state"] = "CANCELED"
-            self._send(200, {"statement_id": statement_id, "status": {"state": "CANCELED"}})
-            return
-        self._send(404, {"error_code": "NOT_FOUND", "message": parsed.path})
+        self.send(200, statement.response(self.server))
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path.startswith("/chunk/"):
-            token = parsed.path.split("/")[-1]
-            chunk = state.STATE.chunks.get(token)
-            if not chunk:
-                self._send(404, {"error_code": "NOT_FOUND", "message": "unknown chunk"})
+        with self.server.lock:
+            link = re.fullmatch(r"/chunk/(\d+)/(\d+)/(\w+)", self.path)
+            if link:
+                self.send_chunk(self.server.statements[link[1]], int(link[2]), link[3])
                 return
-            if chunk.get("forbidden_once"):
-                chunk["forbidden_once"] = False
-                self._send(403, {"error_code": "FORBIDDEN", "message": "link expired"})
+            if not self.headers.get("Authorization", "").startswith("Bearer "):
+                self.send_error_code(401, "UNAUTHORIZED")
                 return
-            header = chunk.get("require_header")
-            if header and self.headers.get(header[0]) != header[1]:
-                self._send(400, {"error_code": "BAD_REQUEST", "message": "missing link header"})
+            path = re.fullmatch(r"/api/2.0/sql/statements/(\d+)(?:/result/chunks/(\d+))?", self.path)
+            statement = self.server.statements[path[1]]
+            if path[2]:
+                self.send(200, statement.result(self.server, int(path[2])))
                 return
-            self._send(200, chunk["body"], "application/octet-stream")
-            return
-        if not self._authorized():
-            self._send(401, {"error_code": "UNAUTHORIZED", "message": "missing token"})
-            return
-        parts = [part for part in parsed.path.split("/") if part]
-        if len(parts) >= 5 and parts[:4] == ["api", "2.0", "sql", "statements"] and parts[-2:][0:1] != ["result"]:
-            if "result" in parts and "chunks" in parts:
-                statement_id = parts[4]
-                chunk_index = int(parts[-1])
-                self._chunk(statement_id, chunk_index)
-                return
-            statement_id = parts[4]
-            self._poll(statement_id)
-            return
-        self._send(404, {"error_code": "NOT_FOUND", "message": parsed.path})
+            self.send(200, statement.response(self.server))
+            statement.polls_left -= 1
 
-    def _submit(self, body):
-        sql = body.get("statement", "")
-        affected = None
-        with state.STATE.lock:
-            state.STATE.recorded.append(sql)
-            affected = apply_statement(sql)
-            if "__429__" in sql and sql not in state.STATE.seen_429:
-                state.STATE.seen_429.add(sql)
-                state.STATE.http_429 += 1
-                self._send(429, {"error_code": "TEMPORARILY_UNAVAILABLE", "message": "slow down"}, extra_headers={"Retry-After": "0"})
-                return
-            if "__503__" in sql and sql not in state.STATE.seen_503:
-                state.STATE.seen_503.add(sql)
-                state.STATE.http_503 += 1
-                self._send(503, {"error_code": "TEMPORARILY_UNAVAILABLE", "message": "unavailable"}, extra_headers={"Retry-After": "0"})
-                return
-            if "__401__" in sql and sql not in state.STATE.seen_401:
-                state.STATE.seen_401.add(sql)
-                self._send(401, {"error_code": "UNAUTHORIZED", "message": "token expired"})
-                return
-        # 429 response above already sent, but Retry-After was not set because _send ended headers.
-        # Re-issue is too late. Set Retry-After by handling 429 before _send. Fixed below for the
-        # first version by sending Retry-After inside a dedicated path. See _send_status.
-        statement_id = str(uuid.uuid4())
-        statement = {
-            "sql": sql,
-            "polls": 0,
-            "state": "SUCCEEDED",
-            "payloads": {},
-            "parameters": body.get("parameters") or [],
-            "format": body.get("format"),
-        }
-        if "__fail__" in sql:
-            statement["state"] = "FAILED"
-            body_out = {
-                "statement_id": statement_id,
-                "status": {"state": "FAILED", "error": {"error_code": "TEST_ERROR", "message": "boom"}},
-            }
-        elif "__slow__" in sql or "__pending__" in sql:
-            statement["state"] = "PENDING"
-            body_out = {"statement_id": statement_id, "status": {"state": "PENDING"}}
-        elif body.get("format") == "JSON_ARRAY" or "information_schema" in sql.lower():
-            meta = metadata_result(sql, statement["parameters"])
-            if meta is None and affected is not None:
-                meta = json_table([("num_affected_rows", "BIGINT")], [[affected]])
-            if meta is None:
-                meta = json_table([("n", "INT")], [[1]])
-            body_out = {"statement_id": statement_id, "status": {"state": "SUCCEEDED"}, **meta}
+    def send_chunk(self, statement, index, link):
+        if link == "forbidden":
+            self.send_error_code(403, "FORBIDDEN")
+        elif link == "expired" or self.headers.get(LINK_HEADER[0]) != LINK_HEADER[1]:
+            self.send_error_code(400, "BAD_LINK")
+        elif self.headers.get("Authorization"):
+            # The real storage service rejects these, and the token must not leave the workspace
+            self.send_error_code(400, "TOKEN_SENT_TO_STORAGE")
         else:
-            expired = "__expire__" in sql
-            forbidden = "__403__" in sql
-            state.STATE.statements[statement_id] = statement
-            body_out = succeeded_arrow(statement_id, sql, expired=expired, forbidden=forbidden)
-            statement["body"] = body_out
-            state.STATE.statements[statement_id] = statement
-            self._send(200, body_out)
-            return
-        statement["body"] = body_out
-        state.STATE.statements[statement_id] = statement
-        self._send(200, body_out)
-
-    def _poll(self, statement_id):
-        statement = state.STATE.statements.get(statement_id)
-        if not statement:
-            self._send(404, {"error_code": "NOT_FOUND", "message": "unknown statement"})
-            return
-        statement["polls"] += 1
-        if statement["state"] == "CANCELED":
-            self._send(
-                200,
-                {
-                    "statement_id": statement_id,
-                    "status": {"state": "CANCELED", "error": {"error_code": "CANCELED", "message": "canceled"}},
-                },
-            )
-            return
-        if "__slow__" in statement["sql"] and statement["state"] == "PENDING":
-            self._send(200, {"statement_id": statement_id, "status": {"state": "PENDING"}})
-            return
-        if "__pending__" in statement["sql"] and statement["polls"] == 1:
-            self._send(200, {"statement_id": statement_id, "status": {"state": "PENDING"}})
-            return
-        if statement["state"] == "FAILED":
-            self._send(200, statement["body"])
-            return
-        if "body" not in statement or statement["body"].get("status", {}).get("state") == "PENDING":
-            expired = "__expire__" in statement["sql"]
-            forbidden = "__403__" in statement["sql"]
-            statement["body"] = succeeded_arrow(statement_id, statement["sql"], expired=expired, forbidden=forbidden)
-            statement["state"] = "SUCCEEDED"
-        self._send(200, statement["body"])
-
-    def _chunk(self, statement_id, chunk_index):
-        statement = state.STATE.statements.get(statement_id)
-        if not statement:
-            self._send(404, {"error_code": "NOT_FOUND", "message": "unknown statement"})
-            return
-        payload = statement.get("payloads", {}).get(chunk_index)
-        if payload is None:
-            self._send(404, {"error_code": "NOT_FOUND", "message": "unknown chunk"})
-            return
-        links = make_links(statement_id, chunk_index, payload, expired=False, forbidden=False)
-        self._send(200, {"external_links": links, "chunk_index": chunk_index})
-
-
-def main():
-    server = ThreadingHTTPServer((HOST, 0), Handler)
-    state.STATE = ServerState(server.server_address[1])
-    print(state.STATE.port, flush=True)
-    server.serve_forever()
+            self.send(200, arrow_stream(statement.columns, statement.chunks[index]))
 
 
 if __name__ == "__main__":
-    main()
+    server = Server()
+    print(server.server_port, flush=True)
+    server.serve_forever()

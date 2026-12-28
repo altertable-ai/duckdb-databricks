@@ -3,6 +3,7 @@
 #include "databricks_ddl.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "storage/databricks_catalog.hpp"
@@ -20,7 +21,7 @@ DatabricksSchemaEntry::DatabricksSchemaEntry(Catalog &catalog, CreateSchemaInfo 
 optional_ptr<CatalogEntry> DatabricksSchemaEntry::CreateTable(CatalogTransaction transaction,
                                                               BoundCreateTableInfo &info) {
 	auto &dbx_catalog = catalog.Cast<DatabricksCatalog>();
-	DatabricksDdl::CreateTable(transaction.GetContext(), dbx_catalog, name.GetIdentifierName(), info.Base());
+	DatabricksDdl::CreateTable(transaction.GetContext(), dbx_catalog, name, info.Base());
 	return LookupEntry(transaction,
 	                   EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(info.Base().GetTableName())));
 }
@@ -54,27 +55,17 @@ optional_ptr<CatalogEntry> DatabricksSchemaEntry::CreateType(CatalogTransaction,
 }
 void DatabricksSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
 	if (info.type != AlterType::ALTER_TABLE) {
-		ThrowUseExecute("ALTER");
+		ThrowUseExecute("ALTER " + EnumUtil::ToString(info.type));
 	}
-	DatabricksDdl::Alter(transaction.GetContext(), catalog.Cast<DatabricksCatalog>(), name.GetIdentifierName(), info);
+	DatabricksDdl::Alter(transaction.GetContext(), catalog.Cast<DatabricksCatalog>(), name,
+	                     info.Cast<AlterTableInfo>());
 }
 void DatabricksSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	if (info.type != CatalogType::TABLE_ENTRY) {
 		ThrowUseExecute("DROP " + CatalogTypeToString(info.type));
 	}
-	DatabricksDdl::DropTable(context, catalog.Cast<DatabricksCatalog>(), name.GetIdentifierName(), info);
-}
-
-void DatabricksSchemaEntry::InvalidateTables() {
-	tables.ClearEntries();
-}
-
-void DatabricksSchemaEntry::EraseTable(const string &table_name) {
-	tables.Erase(table_name);
-}
-
-shared_ptr<CatalogEntry> DatabricksSchemaEntry::GetTableOwner(const string &table_name) {
-	return tables.GetEntryOwner(table_name);
+	DatabricksDdl::DropTable(context, catalog.Cast<DatabricksCatalog>(), name, info.GetQualifiedName().Name(),
+	                         info.if_not_found);
 }
 
 void DatabricksSchemaEntry::Scan(ClientContext &context, CatalogType type,
@@ -94,7 +85,7 @@ optional_ptr<CatalogEntry> DatabricksSchemaEntry::LookupEntry(CatalogTransaction
 	if (lookup_info.GetCatalogType() != CatalogType::TABLE_ENTRY) {
 		return nullptr;
 	}
-	return tables.GetEntry(transaction.GetContext(), lookup_info.GetEntryName());
+	return tables.GetEntry(transaction.GetContext(), Identifier(lookup_info.GetEntryName()));
 }
 
 } // namespace duckdb

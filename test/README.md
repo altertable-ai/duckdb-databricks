@@ -1,11 +1,9 @@
-# Testing this extension
-This directory contains all the tests for this extension. The `sql` directory holds tests that are written as [SQLLogicTests](https://duckdb.org/dev/sqllogictest/intro.html). DuckDB aims to have most its tests in this format as SQL statements, so for the quack extension, this should probably be the goal too.
+# Tests
 
-The root makefile contains targets to build and run all of these tests. To run the SQLLogicTests:
-```bash
-make test
-```
-or 
-```bash
-make test_debug
-```
+The tests are [sqllogictests](https://duckdb.org/docs/stable/dev/sqllogictest/intro).
+
+- `sql/databricks` needs no server. Run it with `make test`.
+- `sql/fake` runs against `scripts/fake_databricks/server.py`. Run it with `make test-fake`.
+- `sql/live` runs against a real warehouse. Run it with `make smoke`.
+
+The README in the repository root lists what each target needs.

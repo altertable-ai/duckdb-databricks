@@ -4,18 +4,21 @@
 #include "duckdb/planner/logical_operator.hpp"
 
 namespace duckdb {
+class DatabricksCatalog;
 class LogicalDelete;
 class LogicalUpdate;
 
 class DatabricksDml : public PhysicalOperator {
 public:
-	DatabricksDml(PhysicalPlan &physical_plan, LogicalOperator &op, string catalog_name, string schema, string sql);
+	DatabricksDml(PhysicalPlan &physical_plan, LogicalOperator &op, DatabricksCatalog &catalog, Identifier schema,
+	              string sql);
 
+	//! Both are empty when the WHERE clause is known to match nothing
 	static string UpdateSql(LogicalUpdate &op);
 	static string DeleteSql(LogicalDelete &op);
 
-	string catalog_name;
-	string schema_name;
+	DatabricksCatalog &catalog;
+	Identifier schema;
 	string sql;
 
 public:

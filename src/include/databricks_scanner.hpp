@@ -9,27 +9,27 @@ class TableCatalogEntry;
 
 struct DatabricksScanBindData : public TableFunctionData {
 	shared_ptr<DatabricksSession> session;
-	//! Databricks catalog, not the DuckDB database name
-	string catalog;
+	vector<DatabricksColumn> columns;
+
+	//! Set for databricks_query(). The statement already ran, and result describes its output.
+	string query;
+	DatabricksStatementResult result;
+
+	//! Set for a table scan. The statement is built and run when the scan starts.
+	optional_ptr<TableCatalogEntry> table_entry;
 	string schema;
 	string table;
-	//! Set for databricks_query(); the statement has already run
-	string query;
-	bool executed = false;
-	DatabricksStatementResult result;
-	vector<DatabricksColumn> columns;
-	TableCatalogEntry *table_entry = nullptr;
-	//! Keeps the table entry and its schema alive for prepared statements.
-	shared_ptr<CatalogEntry> table_lifetime;
-	shared_ptr<CatalogEntry> schema_lifetime;
 	bool filter_pushdown = false;
 	//! Predicate captured by pushdown_complex_filter, without a WHERE keyword.
 	string extra_filter;
-	//! Set by the optimizer. Includes the leading space.
+	//! Set by the optimizer. Both include the leading space.
 	string order_by_clause;
 	string limit_clause;
 	//! SQL of the latest scan, for EXPLAIN ANALYZE output.
 	mutable string last_sql;
+
+	//! True when the warehouse evaluates filters on this column. DuckDB then does not check them again.
+	bool SupportsFilterPushdown(idx_t column_id) const;
 
 	unique_ptr<FunctionData> Copy() const override;
 	bool Equals(const FunctionData &other_p) const override;
@@ -37,10 +37,10 @@ struct DatabricksScanBindData : public TableFunctionData {
 
 class DatabricksScanFunction : public TableFunction {
 public:
+	static constexpr const char *NAME = "databricks_scan";
+
 	DatabricksScanFunction();
 
-	static string BuildQuery(const DatabricksScanBindData &bind_data, const vector<column_t> &column_ids,
-	                         optional_ptr<TableFilterSet> filters);
 	static void SetScanCallbacks(TableFunction &function);
 };
 

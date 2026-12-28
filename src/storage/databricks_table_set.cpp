@@ -1,10 +1,8 @@
 #include "storage/databricks_table_set.hpp"
 
-#include "databricks_statement.hpp"
 #include "databricks_types.hpp"
 #include "databricks_utils.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
-#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "storage/databricks_catalog.hpp"
@@ -16,98 +14,56 @@ DatabricksTableSet::DatabricksTableSet(SchemaCatalogEntry &schema, Catalog &cata
     : DatabricksCatalogSet(catalog), schema(schema) {
 }
 
-struct TableDefinition {
-	string name;
-	string table_type;
-	string comment;
-	vector<DatabricksColumn> columns;
-};
-
-void DatabricksTableSet::LoadEntries(ClientContext &context) {
+vector<shared_ptr<CatalogEntry>> DatabricksTableSet::LoadEntries(ClientContext &context) {
 	auto &dbx_catalog = catalog.Cast<DatabricksCatalog>();
-	auto catalog_name = dbx_catalog.GetConfig().catalog;
-	auto qualified = DatabricksQuoteIdentifier(catalog_name);
-	vector<DatabricksParameter> parameters = {{"schema", schema.name.GetIdentifierName()}};
-	auto sql = "SELECT t.table_name, t.table_type, t.comment AS table_comment, c.column_name, c.ordinal_position, "
-	           "c.full_data_type, c.is_nullable, c.column_default, c.comment AS column_comment FROM " +
-	           qualified + ".information_schema.tables t LEFT JOIN " + qualified +
-	           ".information_schema.columns c ON t.table_schema = c.table_schema AND t.table_name = c.table_name "
+	auto information_schema = DatabricksQuoteIdentifier(dbx_catalog.GetConfig().catalog) + ".information_schema";
+	auto &schema_name = schema.name.GetIdentifierName();
+	// The LEFT JOIN keeps tables without columns. Rows of one table are adjacent.
+	auto sql = "SELECT t.table_name, t.comment AS table_comment, c.column_name, c.full_data_type, c.is_nullable, "
+	           "c.comment AS column_comment FROM " +
+	           information_schema + ".tables t LEFT JOIN " + information_schema +
+	           ".columns c ON t.table_schema = c.table_schema AND t.table_name = c.table_name "
 	           "WHERE t.table_schema = :schema ORDER BY t.table_name, c.ordinal_position";
-	auto rows = dbx_catalog.GetSession()->Execute(context, DatabricksStatementMode::SMALL, sql, catalog_name,
-	                                              schema.name.GetIdentifierName(), parameters);
-	vector<TableDefinition> definitions;
-	unordered_map<string, idx_t> by_name;
-	for (idx_t row = 0; row < rows.rows.size(); row++) {
-		auto name = dbx_catalog.GetSession()->Cell(rows, row, "table_name");
-		if (!name) {
-			continue;
+	auto result = dbx_catalog.GetSession()->Execute(context, DatabricksStatementMode::SMALL, sql, schema_name,
+	                                                {{"schema", schema_name}});
+	vector<shared_ptr<CatalogEntry>> entries;
+	idx_t row = 0;
+	while (row < result.rows.size()) {
+		auto table_name = result.Cell(row, "table_name").value_or(string());
+		CreateTableInfo info(schema, Identifier(table_name));
+		auto table_comment = result.Cell(row, "table_comment");
+		if (table_comment && !table_comment->empty()) {
+			info.comment = Value(*table_comment);
 		}
-		auto found = by_name.find(*name);
-		if (found == by_name.end()) {
-			TableDefinition definition;
-			definition.name = *name;
-			auto table_type = dbx_catalog.GetSession()->Cell(rows, row, "table_type");
-			definition.table_type = table_type ? *table_type : "TABLE";
-			auto comment = dbx_catalog.GetSession()->Cell(rows, row, "table_comment");
-			if (comment) {
-				definition.comment = *comment;
-			}
-			by_name.emplace(definition.name, definitions.size());
-			definitions.push_back(std::move(definition));
-			found = by_name.find(*name);
-		}
-		auto column_name = dbx_catalog.GetSession()->Cell(rows, row, "column_name");
-		auto type_text = dbx_catalog.GetSession()->Cell(rows, row, "full_data_type");
-		if (!column_name || !type_text) {
-			continue;
-		}
-		DatabricksColumn column;
-		column.name = *column_name;
-		column.type_text = *type_text;
-		column.type = DatabricksTypes::Parse(column.type_text);
-		auto nullable = dbx_catalog.GetSession()->Cell(rows, row, "is_nullable");
-		column.nullable = !nullable || !StringUtil::CIEquals(*nullable, "NO");
-		auto default_sql = dbx_catalog.GetSession()->Cell(rows, row, "column_default");
-		if (default_sql) {
-			column.default_sql = *default_sql;
-		}
-		auto comment = dbx_catalog.GetSession()->Cell(rows, row, "column_comment");
-		if (comment) {
-			column.comment = *comment;
-		}
-		definitions[found->second].columns.push_back(std::move(column));
-	}
-	for (auto &definition : definitions) {
-		CreateTableInfo info(schema, Identifier(definition.name));
-		if (!definition.comment.empty()) {
-			info.comment = Value(definition.comment);
-		}
-		case_insensitive_map_t<string> seen;
+		vector<DatabricksColumn> columns;
 		string column_collision;
-		vector<DatabricksColumn> kept;
-		for (auto &column : definition.columns) {
-			auto previous = seen.find(column.name);
-			if (previous != seen.end()) {
-				if (column_collision.empty()) {
-					column_collision = "\"" + previous->second + "\" and \"" + column.name + "\"";
-				}
+		for (; row < result.rows.size() && result.Cell(row, "table_name") == table_name; row++) {
+			auto column_name = result.Cell(row, "column_name");
+			auto type_text = result.Cell(row, "full_data_type");
+			if (!column_name || !type_text) {
 				continue;
 			}
-			seen.emplace(column.name, column.name);
-			auto index = info.columns.LogicalColumnCount();
-			ColumnDefinition column_def(Identifier(column.name), column.type);
-			if (!column.comment.empty()) {
-				column_def.SetComment(Value(column.comment));
+			Identifier identifier(*column_name);
+			if (info.columns.ColumnExists(identifier)) {
+				auto &previous = info.columns.GetColumn(identifier).Name().GetIdentifierName();
+				column_collision = "\"" + previous + "\" and \"" + *column_name + "\"";
+				continue;
 			}
-			info.columns.AddColumn(std::move(column_def));
-			if (!column.nullable) {
-				info.constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(index)));
+			ColumnDefinition column(identifier, DatabricksTypes::Parse(*type_text));
+			auto column_comment = result.Cell(row, "column_comment");
+			if (column_comment && !column_comment->empty()) {
+				column.SetComment(Value(*column_comment));
 			}
-			kept.push_back(std::move(column));
+			if (result.Cell(row, "is_nullable") == string("NO")) {
+				info.constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(columns.size())));
+			}
+			columns.push_back({*column_name, *type_text, column.Type()});
+			info.columns.AddColumn(std::move(column));
 		}
-		CreateEntry(make_uniq<DatabricksTableEntry>(catalog, schema, info, std::move(kept), definition.table_type,
-		                                            std::move(column_collision)));
+		entries.push_back(make_shared_ptr<DatabricksTableEntry>(catalog, schema, info, std::move(columns),
+		                                                        std::move(column_collision)));
 	}
+	return entries;
 }
 
 } // namespace duckdb

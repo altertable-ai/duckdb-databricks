@@ -4,20 +4,12 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
 
 namespace duckdb {
 
 inline string DatabricksQuoteIdentifier(const string &name) {
-	string result = "`";
-	for (auto ch : name) {
-		if (ch == '`') {
-			result += "``";
-		} else {
-			result.push_back(ch);
-		}
-	}
-	result.push_back('`');
-	return result;
+	return "`" + StringUtil::Replace(name, "`", "``") + "`";
 }
 
 inline string DatabricksQuoteIdentifier(const Identifier &name) {
@@ -54,28 +46,18 @@ inline string DatabricksRedactUrl(const string &url) {
 	return url.substr(0, query) + "?redacted";
 }
 
-inline idx_t DatabricksSettingIndex(ClientContext &context, const string &key, idx_t fallback) {
+//! The current value of a dbx_ setting. A setting that was set to NULL has its default value.
+template <class T>
+T DatabricksSetting(ClientContext &context, const char *name) {
 	Value value;
-	if (!context.TryGetCurrentSetting(Identifier(key), value) || value.IsNull()) {
-		return fallback;
+	if (!context.TryGetCurrentSetting(Identifier(name), value) || value.IsNull()) {
+		ExtensionOption option;
+		if (!DBConfig::GetConfig(context).TryGetExtensionOption(Identifier(name), option)) {
+			throw InternalException("Databricks setting \"%s\" is not registered", name);
+		}
+		value = option.default_value;
 	}
-	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
-}
-
-inline bool DatabricksSettingBool(ClientContext &context, const string &key, bool fallback) {
-	Value value;
-	if (!context.TryGetCurrentSetting(Identifier(key), value) || value.IsNull()) {
-		return fallback;
-	}
-	return BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-}
-
-inline string DatabricksSettingString(ClientContext &context, const string &key, const string &fallback) {
-	Value value;
-	if (!context.TryGetCurrentSetting(Identifier(key), value) || value.IsNull()) {
-		return fallback;
-	}
-	return StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+	return value.GetValue<T>();
 }
 
 } // namespace duckdb

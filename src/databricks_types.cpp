@@ -37,32 +37,36 @@ private:
 		return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
 	}
 
-	string ReadWord() {
+	//! The next word in upper case, without consuming it. Empty when the next token is not a word.
+	string PeekWord() {
 		Skip();
-		if (i >= input.size() || !IsWordChar(input[i]) || std::isdigit(static_cast<unsigned char>(input[i]))) {
-			throw InvalidInputException("Expected a type name in Databricks type \"%s\"", input);
+		if (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) {
+			return string();
 		}
-		auto start = i;
-		while (i < input.size() && IsWordChar(input[i])) {
-			i++;
+		auto end = i;
+		while (end < input.size() && IsWordChar(input[end])) {
+			end++;
 		}
-		return input.substr(start, i - start);
+		return StringUtil::Upper(input.substr(i, end - i));
 	}
 
-	string PeekWord() {
-		auto saved = i;
-		Skip();
-		if (i >= input.size() || !IsWordChar(input[i]) || std::isdigit(static_cast<unsigned char>(input[i]))) {
-			i = saved;
-			return "";
+	//! The next word as written
+	string ReadWord() {
+		auto length = PeekWord().size();
+		if (length == 0) {
+			throw InvalidInputException("Expected a name in Databricks type \"%s\"", input);
 		}
-		auto start = i;
-		while (i < input.size() && IsWordChar(input[i])) {
-			i++;
+		i += length;
+		return input.substr(i - length, length);
+	}
+
+	bool ConsumeWord(const char *expected) {
+		auto word = PeekWord();
+		if (word != expected) {
+			return false;
 		}
-		auto word = input.substr(start, i - start);
-		i = saved;
-		return word;
+		i += word.size();
+		return true;
 	}
 
 	bool Consume(char expected) {
@@ -116,40 +120,16 @@ private:
 		return ReadWord();
 	}
 
-	void SkipNotNull() {
-		auto next = StringUtil::Upper(PeekWord());
-		if (next != "NOT") {
+	//! (10), (4326), (ANY) and similar parameters that do not change the DuckDB type
+	void SkipParameters() {
+		if (!Consume('(')) {
 			return;
 		}
-		ReadWord();
-		auto null_word = StringUtil::Upper(ReadWord());
-		if (null_word != "NULL") {
-			throw InvalidInputException("Expected NULL after NOT in Databricks type \"%s\"", input);
+		auto end = input.find(')', i);
+		if (end == string::npos) {
+			throw InvalidInputException("Expected ')' in Databricks type \"%s\"", input);
 		}
-	}
-
-	void SkipCollate() {
-		if (StringUtil::Upper(PeekWord()) != "COLLATE") {
-			return;
-		}
-		ReadWord();
-		Skip();
-		if (i < input.size() && input[i] == '`') {
-			ReadFieldName();
-			return;
-		}
-		ReadWord();
-	}
-
-	void ConsumeIntervalQualifier() {
-		while (true) {
-			auto next = StringUtil::Upper(PeekWord());
-			if (next != "YEAR" && next != "MONTH" && next != "DAY" && next != "HOUR" && next != "MINUTE" &&
-			    next != "SECOND" && next != "TO") {
-				break;
-			}
-			ReadWord();
-		}
+		i = end + 1;
 	}
 
 	LogicalType ParseType() {
@@ -170,47 +150,34 @@ private:
 		} else if (word == "STRUCT") {
 			Expect('<');
 			child_list_t<LogicalType> children;
-			Skip();
 			if (!Consume('>')) {
-				while (true) {
+				do {
 					auto name = ReadFieldName();
 					Expect(':');
 					children.emplace_back(std::move(name), ParseType());
-					if (!Consume(',')) {
-						break;
-					}
-				}
+				} while (Consume(','));
 				Expect('>');
 			}
 			result = LogicalType::STRUCT(std::move(children));
 		} else if (word == "DECIMAL" || word == "DEC" || word == "NUMERIC") {
-			uint8_t width = 38;
-			uint8_t scale = 0;
+			int64_t width = 38;
+			int64_t scale = 0;
 			if (Consume('(')) {
-				auto parsed_width = ReadInt();
+				width = ReadInt();
 				if (Consume(',')) {
-					auto parsed_scale = ReadInt();
-					if (parsed_scale < 0 || parsed_scale > 38) {
-						throw InvalidInputException("Decimal scale %d is out of range in \"%s\"", parsed_scale, input);
-					}
-					scale = static_cast<uint8_t>(parsed_scale);
+					scale = ReadInt();
 				}
 				Expect(')');
-				if (parsed_width < 1 || parsed_width > 38 || scale > parsed_width) {
-					throw InvalidInputException("Decimal precision %d is out of range in \"%s\"", parsed_width, input);
-				}
-				width = static_cast<uint8_t>(parsed_width);
 			}
-			result = LogicalType::DECIMAL(width, scale);
-		} else if (word == "STRING" || word == "CHAR" || word == "CHARACTER" || word == "VARCHAR") {
-			if (Consume('(')) {
-				ReadInt();
-				Expect(')');
+			if (width < 1 || width > 38 || scale > width) {
+				throw InvalidInputException("Decimal precision or scale is out of range in Databricks type \"%s\"",
+				                            input);
 			}
-			SkipCollate();
-			result = LogicalType::VARCHAR;
+			result = LogicalType::DECIMAL(static_cast<uint8_t>(width), static_cast<uint8_t>(scale));
 		} else if (word == "INTERVAL") {
-			ConsumeIntervalQualifier();
+			while (ConsumeWord("YEAR") || ConsumeWord("MONTH") || ConsumeWord("DAY") || ConsumeWord("HOUR") ||
+			       ConsumeWord("MINUTE") || ConsumeWord("SECOND") || ConsumeWord("TO")) {
+			}
 			result = LogicalType::INTERVAL;
 		} else if (word == "BOOLEAN" || word == "BOOL") {
 			result = LogicalType::BOOLEAN;
@@ -239,10 +206,16 @@ private:
 		} else if (word == "VOID") {
 			result = LogicalType::INTEGER;
 		} else {
-			// GEOMETRY, GEOGRAPHY, OBJECT, and anything else the warehouse adds
+			// STRING, CHAR, VARCHAR, GEOMETRY, GEOGRAPHY, OBJECT, and anything else the warehouse adds
+			SkipParameters();
+			if (ConsumeWord("COLLATE")) {
+				ReadFieldName();
+			}
 			result = LogicalType::VARCHAR;
 		}
-		SkipNotNull();
+		if (ConsumeWord("NOT") && !ConsumeWord("NULL")) {
+			throw InvalidInputException("Expected NULL after NOT in Databricks type \"%s\"", input);
+		}
 		return result;
 	}
 };
@@ -253,13 +226,7 @@ LogicalType DatabricksTypes::Parse(const string &type_text) {
 	if (type_text.empty()) {
 		throw InvalidInputException("Databricks type text is empty");
 	}
-	try {
-		return TypeParser(type_text).Parse();
-	} catch (const InvalidInputException &) {
-		throw;
-	} catch (const std::exception &ex) {
-		throw InvalidInputException("Failed to parse Databricks type \"%s\": %s", type_text, ex.what());
-	}
+	return TypeParser(type_text).Parse();
 }
 
 } // namespace duckdb

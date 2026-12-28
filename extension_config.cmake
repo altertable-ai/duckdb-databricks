@@ -1,9 +1,4 @@
-# This file is included by DuckDB's build system. It specifies which extension to load
-
-# Extension from this repo
+# DuckDB's build includes this file to find the extensions to build
 duckdb_extension_load(databricks
     SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}
 )
-
-# Any extra extensions that should be built
-# e.g.: duckdb_extension_load(json)

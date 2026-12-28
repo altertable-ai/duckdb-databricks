@@ -2,35 +2,31 @@
 
 #include "databricks_config.hpp"
 #include "duckdb/common/mutex.hpp"
-#include "duckdb/main/client_context.hpp"
 
 #include <chrono>
 
 namespace duckdb {
+class ClientContext;
 
 class DatabricksAuth {
 public:
-	explicit DatabricksAuth(DatabricksConfig config);
+	//! config must outlive this object
+	explicit DatabricksAuth(const DatabricksConfig &config);
 
-	//! Bearer token. PAT returns the configured token. M2M refreshes under the mutex when the cached token
-	//! is within 60 seconds of expiry.
+	//! "Authorization: Bearer ..." header line. A service principal's token is fetched on first use and again
+	//! within 60 seconds of its expiry.
 	string AuthorizationHeader(ClientContext &context);
-	//! Drops the cached M2M token so the next AuthorizationHeader() fetches a new one
-	void Invalidate();
-
-	const DatabricksConfig &Config() const {
-		return config;
-	}
+	//! Forgets a token the server rejected. Returns false when there is no way to get another one.
+	bool Invalidate();
 
 private:
 	void Refresh(ClientContext &context);
-	bool TokenIsFresh() const;
 
-	DatabricksConfig config;
+	const DatabricksConfig &config;
 	mutex lock;
 	string access_token;
-	std::chrono::steady_clock::time_point expires_at {};
-	bool has_token = false;
+	//! Holds the epoch while there is no token
+	std::chrono::steady_clock::time_point expires_at;
 };
 
 } // namespace duckdb
