@@ -8,7 +8,7 @@ namespace duckdb {
 class DatabricksTableEntry : public TableCatalogEntry {
 public:
 	DatabricksTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
-	                     vector<DatabricksColumn> columns, string table_type, string column_collision);
+	                     vector<DatabricksColumn> columns, string column_collision);
 
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
@@ -21,20 +21,14 @@ public:
 	}
 
 	//! Alias on UPDATE SET values that the user wrote, as opposed to SET col = DEFAULT
-	static const Identifier USER_ASSIGNMENT_ALIAS;
+	static constexpr const char *USER_ASSIGNMENT_ALIAS = "databricks_user_assignment";
 
-	const vector<DatabricksColumn> &GetDatabricksColumns() const {
-		return columns;
-	}
-	const string &GetTableType() const {
-		return table_type;
-	}
 	void ThrowIfColumnsCollide() const;
 
 private:
 	ColumnList column_list;
 	vector<DatabricksColumn> columns;
-	string table_type;
+	//! Two column names that differ only in case, if the table has such columns
 	string column_collision;
 };
 

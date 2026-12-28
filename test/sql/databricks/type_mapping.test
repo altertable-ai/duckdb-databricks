@@ -53,3 +53,21 @@ query I
 SELECT databricks_type_mapping('GEOMETRY');
 ----
 VARCHAR
+
+query I
+SELECT databricks_type_mapping(t) FROM (VALUES ('GEOMETRY(4326)'), ('GEOGRAPHY(ANY)'), ('string collate UTF8_LCASE'), ('INTERVAL DAY TO SECOND')) v(t);
+----
+VARCHAR
+VARCHAR
+VARCHAR
+INTERVAL
+
+statement error
+SELECT databricks_type_mapping('ARRAY<INT');
+----
+Databricks type "ARRAY<INT"
+
+statement error
+SELECT databricks_type_mapping('DECIMAL(39,0)');
+----
+out of range

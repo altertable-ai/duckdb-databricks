@@ -10,18 +10,15 @@
 
 namespace duckdb {
 
-vector<DatabricksArrowBatch> DatabricksDecodeArrow(ClientContext &context, const string &bytes) {
-	if (bytes.empty()) {
-		return {};
-	}
-	auto buffer = arrow::Buffer::FromString(bytes);
+vector<DatabricksArrowBatch> DatabricksDecodeArrow(ClientContext &context, string bytes) {
+	auto buffer = arrow::Buffer::FromString(std::move(bytes));
 	auto input = std::make_shared<arrow::io::BufferReader>(buffer);
 	auto opened = arrow::ipc::RecordBatchStreamReader::Open(input);
 	if (!opened.ok()) {
 		throw IOException("Databricks transport error during chunk download: Arrow stream could not be opened: %s",
 		                  opened.status().ToString());
 	}
-	auto reader = opened.ValueOrDie();
+	auto &reader = *opened;
 	vector<DatabricksArrowBatch> batches;
 	while (true) {
 		std::shared_ptr<arrow::RecordBatch> batch;

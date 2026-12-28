@@ -2,10 +2,11 @@
 
 #include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 
@@ -42,6 +43,7 @@ void DatabricksTransactionManager::RetireEntries(vector<shared_ptr<CatalogEntry>
 }
 
 void DatabricksTransactionManager::EndTransaction(Transaction &transaction) {
+	// Destroyed after the lock is released
 	unique_ptr<DatabricksTransaction> ended;
 	vector<RetiredBatch> released;
 	lock_guard<mutex> guard(transaction_lock);
@@ -54,21 +56,13 @@ void DatabricksTransactionManager::EndTransaction(Transaction &transaction) {
 	for (auto &active : transactions) {
 		oldest_active = MinValue(oldest_active, active.second->GetTransactionId());
 	}
-	idx_t release_count = 0;
-	while (release_count < retired.size() && retired[release_count].stamp <= oldest_active) {
-		release_count++;
-	}
-	if (release_count == 0) {
-		return;
-	}
-	for (idx_t i = 0; i < release_count; i++) {
-		released.push_back(std::move(retired[i]));
-	}
-	retired.erase(retired.begin(), retired.begin() + static_cast<std::ptrdiff_t>(release_count));
+	auto kept = std::find_if(retired.begin(), retired.end(),
+	                         [&](const RetiredBatch &batch) { return batch.stamp > oldest_active; });
+	released.assign(std::make_move_iterator(retired.begin()), std::make_move_iterator(kept));
+	retired.erase(retired.begin(), kept);
 }
 
-ErrorData DatabricksTransactionManager::CommitTransaction(ClientContext &context, Transaction &transaction) {
-	(void)context;
+ErrorData DatabricksTransactionManager::CommitTransaction(ClientContext &, Transaction &transaction) {
 	EndTransaction(transaction);
 	return ErrorData();
 }
@@ -84,9 +78,7 @@ void DatabricksTransactionManager::RollbackTransaction(Transaction &transaction)
 	EndTransaction(transaction);
 }
 
-void DatabricksTransactionManager::Checkpoint(ClientContext &context, bool force) {
-	(void)context;
-	(void)force;
+void DatabricksTransactionManager::Checkpoint(ClientContext &, bool) {
 }
 
 } // namespace duckdb

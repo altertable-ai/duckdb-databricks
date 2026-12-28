@@ -32,43 +32,36 @@ fi
 RUN_ID="$(date +%Y%m%d%H%M%S)_$$"
 export DATABRICKS_TEST_SCHEMA="duckdb_test_${RUN_ID}"
 
-sql() {
-	"${DUCKDB}" -unsigned -c "$1"
-}
+if [[ -n "${DATABRICKS_TOKEN:-}" ]]; then
+	AUTH="TOKEN getenv('DATABRICKS_TOKEN')"
+else
+	AUTH="CLIENT_ID getenv('DATABRICKS_CLIENT_ID'), CLIENT_SECRET getenv('DATABRICKS_CLIENT_SECRET')"
+fi
 
-auth_sql() {
-	if [[ -n "${DATABRICKS_TOKEN:-}" ]]; then
-		printf "%s" "TOKEN getenv('DATABRICKS_TOKEN')"
-	else
-		printf "%s" "CLIENT_ID getenv('DATABRICKS_CLIENT_ID'), CLIENT_SECRET getenv('DATABRICKS_CLIENT_SECRET')"
-	fi
-}
-
-cleanup() {
-	sql "
+# Run one statement in the warehouse
+warehouse() {
+	"${DUCKDB}" -unsigned -c "
 LOAD '${EXTENSION}';
-CREATE SECRET dbx (TYPE databricks, HOST getenv('DATABRICKS_HOST'), WAREHOUSE_ID getenv('DATABRICKS_WAREHOUSE_ID'), $(auth_sql), CATALOG getenv('DATABRICKS_TEST_CATALOG'));
+CREATE SECRET dbx (TYPE databricks, HOST getenv('DATABRICKS_HOST'), WAREHOUSE_ID getenv('DATABRICKS_WAREHOUSE_ID'), ${AUTH}, CATALOG getenv('DATABRICKS_TEST_CATALOG'));
 ATTACH '' AS db (TYPE databricks, SECRET dbx);
-CALL databricks_execute('db', 'DROP SCHEMA IF EXISTS ${DATABRICKS_TEST_SCHEMA} CASCADE');
-" >/dev/null 2>&1 || true
+CALL databricks_execute('db', '$1');
+" >/dev/null
+}
+
+OUTPUT="$(mktemp)"
+cleanup() {
+	rm -f "${OUTPUT}"
+	if ! warehouse "DROP SCHEMA IF EXISTS ${DATABRICKS_TEST_SCHEMA} CASCADE"; then
+		echo "WARNING: could not drop schema ${DATABRICKS_TEST_SCHEMA}" >&2
+	fi
 }
 trap cleanup EXIT
 
 echo "==> Creating schema ${DATABRICKS_TEST_SCHEMA}"
-sql "
-LOAD '${EXTENSION}';
-CREATE SECRET dbx (TYPE databricks, HOST getenv('DATABRICKS_HOST'), WAREHOUSE_ID getenv('DATABRICKS_WAREHOUSE_ID'), $(auth_sql), CATALOG getenv('DATABRICKS_TEST_CATALOG'));
-ATTACH '' AS db (TYPE databricks, SECRET dbx);
-CALL databricks_execute('db', 'CREATE SCHEMA IF NOT EXISTS ${DATABRICKS_TEST_SCHEMA}');
-" >/dev/null
+warehouse "CREATE SCHEMA IF NOT EXISTS ${DATABRICKS_TEST_SCHEMA}"
 
-OUTPUT="$(mktemp)"
 set +e
-if [[ $# -gt 0 ]]; then
-	"${UNITTEST}" "$@" 2>&1 | tee "${OUTPUT}"
-else
-	"${UNITTEST}" "test/sql/*" 2>&1 | tee "${OUTPUT}"
-fi
+"${UNITTEST}" "${@:-test/sql/*}" 2>&1 | tee "${OUTPUT}"
 STATUS="${PIPESTATUS[0]}"
 set -e
 if grep -q "No tests ran" "${OUTPUT}"; then

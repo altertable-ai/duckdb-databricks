@@ -12,13 +12,7 @@ if [[ ! -x "${UNITTEST}" ]]; then
 	exit 1
 fi
 
-PYTHON="${FAKE_DATABRICKS_PYTHON:-}"
-if [[ -z "${PYTHON}" && -x /tmp/dbx-probe/bin/python ]]; then
-	PYTHON=/tmp/dbx-probe/bin/python
-fi
-if [[ -z "${PYTHON}" ]]; then
-	PYTHON=python3
-fi
+PYTHON="${FAKE_DATABRICKS_PYTHON:-python3}"
 if ! "${PYTHON}" -c "import pyarrow" >/dev/null 2>&1; then
 	echo "ERROR: ${PYTHON} cannot import pyarrow. Set FAKE_DATABRICKS_PYTHON." >&2
 	exit 1
@@ -55,7 +49,7 @@ if [[ -z "${PORT}" ]]; then
 fi
 export FAKE_DATABRICKS_PORT="${PORT}"
 
-OUTPUT="$(mktemp)"
+OUTPUT="${TMP}/output"
 set +e
 "${UNITTEST}" "test/sql/fake/*" 2>&1 | tee "${OUTPUT}"
 STATUS="${PIPESTATUS[0]}"

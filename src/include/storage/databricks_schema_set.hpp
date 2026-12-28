@@ -6,10 +6,10 @@ namespace duckdb {
 
 class DatabricksSchemaSet : public DatabricksCatalogSet {
 public:
-	explicit DatabricksSchemaSet(Catalog &catalog);
+	using DatabricksCatalogSet::DatabricksCatalogSet;
 
 protected:
-	void LoadEntries(ClientContext &context) override;
+	vector<shared_ptr<CatalogEntry>> LoadEntries(ClientContext &context) override;
 };
 
 } // namespace duckdb

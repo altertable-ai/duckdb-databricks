@@ -10,7 +10,7 @@ public:
 	DatabricksTableSet(SchemaCatalogEntry &schema, Catalog &catalog);
 
 protected:
-	void LoadEntries(ClientContext &context) override;
+	vector<shared_ptr<CatalogEntry>> LoadEntries(ClientContext &context) override;
 
 private:
 	SchemaCatalogEntry &schema;

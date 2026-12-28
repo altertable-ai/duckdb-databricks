@@ -6,51 +6,40 @@
 
 namespace duckdb {
 
-void DatabricksConfig::SetHost(string raw) {
-	StringUtil::Trim(raw);
-	while (!raw.empty() && raw.back() == '/') {
-		raw.pop_back();
+void DatabricksConfig::SetHost(string host) {
+	StringUtil::Trim(host);
+	string scheme = "https://";
+	auto scheme_end = host.find("://");
+	if (scheme_end != string::npos) {
+		scheme = StringUtil::Lower(host.substr(0, scheme_end + 3));
+		host = host.substr(scheme_end + 3);
 	}
-	auto lower = StringUtil::Lower(raw);
-	if (StringUtil::StartsWith(lower, "https://")) {
-		scheme = "https";
-		raw = raw.substr(8);
-	} else if (StringUtil::StartsWith(lower, "http://")) {
-		scheme = "http";
-		raw = raw.substr(7);
-	} else {
-		scheme = "https";
+	if (scheme != "https://" && scheme != "http://") {
+		throw InvalidInputException("HOST must be a hostname or an https:// URL");
 	}
-	auto slash = raw.find('/');
-	if (slash != string::npos) {
-		raw = raw.substr(0, slash);
-	}
-	host = std::move(raw);
+	host = host.substr(0, host.find('/'));
 	if (host.empty()) {
 		throw InvalidInputException("HOST is required");
 	}
+	base_url = scheme + host;
 }
 
 void DatabricksConfig::ValidateAuth() const {
-	if (host.empty()) {
+	if (base_url.empty()) {
 		throw InvalidInputException("HOST is required");
 	}
-	auto has_token = !token.empty();
-	auto has_id = !client_id.empty();
-	auto has_secret = !client_secret.empty();
-	if (has_token && (has_id || has_secret)) {
-		throw InvalidInputException("TOKEN cannot be combined with CLIENT_ID");
-	}
-	if (has_token) {
+	if (!token.empty()) {
+		if (!client_id.empty() || !client_secret.empty()) {
+			throw InvalidInputException("TOKEN cannot be combined with CLIENT_ID");
+		}
 		return;
 	}
-	if (has_id && has_secret) {
-		return;
+	if (client_id.empty() && client_secret.empty()) {
+		throw InvalidInputException("Specify TOKEN, or CLIENT_ID and CLIENT_SECRET");
 	}
-	if (has_id != has_secret) {
+	if (client_id.empty() || client_secret.empty()) {
 		throw InvalidInputException("CLIENT_ID and CLIENT_SECRET must both be set");
 	}
-	throw InvalidInputException("Specify TOKEN, or CLIENT_ID and CLIENT_SECRET");
 }
 
 void DatabricksConfig::ValidateAttach() const {
@@ -61,14 +50,6 @@ void DatabricksConfig::ValidateAttach() const {
 	if (catalog.empty()) {
 		throw BinderException("ATTACH requires a catalog name, or CATALOG on the secret");
 	}
-}
-
-string DatabricksConfig::BaseUrl() const {
-	return scheme + "://" + host;
-}
-
-string DatabricksConfig::Identity() const {
-	return BaseUrl() + "/" + warehouse_id + "/" + catalog;
 }
 
 } // namespace duckdb

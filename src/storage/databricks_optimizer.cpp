@@ -7,7 +7,6 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 
 namespace duckdb {
@@ -21,149 +20,109 @@ static optional_ptr<LogicalGet> FindDatabricksScan(LogicalOperator &op) {
 		return nullptr;
 	}
 	auto &get = current.get().Cast<LogicalGet>();
-	if (get.function.GetName() != "databricks_scan" || !get.bind_data) {
+	if (get.function.GetName() != DatabricksScanFunction::NAME) {
 		return nullptr;
 	}
 	return &get;
 }
 
-static bool AllFiltersPushed(LogicalGet &get, const DatabricksScanBindData &bind_data) {
-	if (!bind_data.filter_pushdown) {
-		return !get.table_filters.HasFilters();
-	}
-	auto &column_ids = get.GetColumnIds();
+//! DuckDB checks a filter on an unsupported column above the scan, so a LIMIT in the scan would come too early.
+static bool AllFiltersPushed(const LogicalGet &get, const DatabricksScanBindData &bind_data) {
 	for (auto &entry : get.table_filters) {
-		auto projection_index = entry.GetIndex().GetIndex();
-		if (projection_index >= column_ids.size()) {
-			return false;
-		}
-		auto column_id = column_ids[projection_index].GetPrimaryIndex();
-		if (IsVirtualColumn(column_id) || column_id >= bind_data.columns.size() ||
-		    !DatabricksExpressions::SupportsFilterPushdown(bind_data.columns[column_id])) {
-			return false;
-		}
-		try {
-			auto &column = bind_data.columns[column_id];
-			DatabricksExpressions::TransformFilter(DatabricksQuoteIdentifier(column.name), entry.Filter(), column.type);
-		} catch (const NotImplementedException &) {
+		auto &column_index = get.GetColumnIds()[entry.GetIndex().GetIndex()];
+		if (!bind_data.SupportsFilterPushdown(column_index.GetPrimaryIndex())) {
 			return false;
 		}
 	}
 	return true;
 }
 
-static string TraceColumn(Expression &expr, LogicalOperator &child, LogicalGet &get,
-                          const DatabricksScanBindData &bind_data) {
-	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return string();
-	}
-	auto &column_ref = expr.Cast<BoundColumnRefExpression>();
-	if (column_ref.Depth() > 0) {
-		return string();
-	}
-	auto binding = column_ref.Binding();
-	reference<LogicalOperator> current = child;
-	while (current.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		auto &projection = current.get().Cast<LogicalProjection>();
-		if (binding.table_index != projection.table_index || binding.column_index >= projection.expressions.size()) {
-			return string();
+//! Follows a column through the projections between child and the scan. Empty when it cannot be sorted remotely.
+static string TraceColumn(const Expression &expr, const LogicalOperator &child, const LogicalGet &get) {
+	reference<const Expression> column = expr;
+	reference<const LogicalOperator> current = child;
+	while (column.get().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &binding = column.get().Cast<BoundColumnRefExpression>().Binding();
+		if (current.get().type != LogicalOperatorType::LOGICAL_PROJECTION) {
+			return DatabricksExpressions::PushdownColumn(get, binding);
 		}
-		auto &projected = *projection.expressions[binding.column_index];
-		if (projected.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-			return string();
-		}
-		auto &inner = projected.Cast<BoundColumnRefExpression>();
-		if (inner.Depth() > 0) {
-			return string();
-		}
-		binding = inner.Binding();
+		column = *current.get().expressions[binding.column_index];
 		current = *current.get().children[0];
 	}
-	if (binding.table_index != get.table_index) {
-		return string();
-	}
-	auto &column_ids = get.GetColumnIds();
-	if (binding.column_index >= column_ids.size() || column_ids[binding.column_index].IsVirtualColumn()) {
-		return string();
-	}
-	auto column_id = column_ids[binding.column_index].GetPrimaryIndex();
-	if (column_id >= bind_data.columns.size()) {
-		return string();
-	}
-	auto &column = bind_data.columns[column_id];
-	if (!DatabricksExpressions::SupportsFilterPushdown(column)) {
-		return string();
-	}
-	return DatabricksQuoteIdentifier(column.name);
+	return string();
 }
 
-static string BuildOrderByClause(vector<BoundOrderByNode> &orders, LogicalOperator &child, LogicalGet &get,
-                                 const DatabricksScanBindData &bind_data) {
+static string OrderBySql(const vector<BoundOrderByNode> &orders, const LogicalOperator &child, const LogicalGet &get) {
 	vector<string> keys;
 	for (auto &order : orders) {
-		auto column = TraceColumn(*order.expression, child, get, bind_data);
+		auto column = TraceColumn(*order.expression, child, get);
 		if (column.empty()) {
 			return string();
 		}
-		if (order.type != OrderType::ASCENDING && order.type != OrderType::DESCENDING) {
-			return string();
-		}
-		if (order.null_order != OrderByNullType::NULLS_FIRST && order.null_order != OrderByNullType::NULLS_LAST) {
-			return string();
-		}
-		auto descending = order.type == OrderType::DESCENDING;
-		auto nulls_first = order.null_order == OrderByNullType::NULLS_FIRST;
-		keys.push_back(column + (descending ? " DESC" : " ASC") + (nulls_first ? " NULLS FIRST" : " NULLS LAST"));
+		keys.push_back(column + (order.type == OrderType::DESCENDING ? " DESC" : " ASC") +
+		               (order.null_order == OrderByNullType::NULLS_FIRST ? " NULLS FIRST" : " NULLS LAST"));
 	}
 	return " ORDER BY " + StringUtil::Join(keys, ", ");
 }
 
-static void OptimizeRecursive(unique_ptr<LogicalOperator> &op, bool order_pushdown) {
-	if (order_pushdown && op->type == LogicalOperatorType::LOGICAL_TOP_N) {
-		auto &top_n = op->Cast<LogicalTopN>();
-		auto get = FindDatabricksScan(*op->children[0]);
-		if (get) {
-			auto &bind_data = get->bind_data->CastNoConst<DatabricksScanBindData>();
-			if (bind_data.limit_clause.empty() && AllFiltersPushed(*get, bind_data)) {
-				auto order_by = BuildOrderByClause(top_n.orders, *op->children[0], *get, bind_data);
-				if (!order_by.empty()) {
-					bind_data.order_by_clause = order_by;
-					bind_data.limit_clause = " LIMIT " + to_string(top_n.limit);
-					if (top_n.offset > 0) {
-						bind_data.limit_clause += " OFFSET " + to_string(top_n.offset);
-					}
-					get->function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
-					op = std::move(op->children[0]);
-					return;
-				}
-			}
+static string LimitSql(idx_t limit, idx_t offset) {
+	auto sql = " LIMIT " + to_string(limit);
+	if (offset > 0) {
+		sql += " OFFSET " + to_string(offset);
+	}
+	return sql;
+}
+
+//! Moves the LIMIT or TOP_N in op into the scan below it. Returns false when it has to stay in DuckDB.
+static bool TryPushLimit(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_LIMIT && op.type != LogicalOperatorType::LOGICAL_TOP_N) {
+		return false;
+	}
+	auto &child = *op.children[0];
+	auto get = FindDatabricksScan(child);
+	if (!get) {
+		return false;
+	}
+	auto &bind_data = get->bind_data->Cast<DatabricksScanBindData>();
+	if (!bind_data.limit_clause.empty() || !AllFiltersPushed(*get, bind_data)) {
+		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_TOP_N) {
+		auto &top_n = op.Cast<LogicalTopN>();
+		auto order_by = OrderBySql(top_n.orders, child, *get);
+		if (order_by.empty()) {
+			return false;
 		}
-	} else if (op->type == LogicalOperatorType::LOGICAL_LIMIT) {
-		auto &limit = op->Cast<LogicalLimit>();
-		auto get = FindDatabricksScan(*op->children[0]);
-		auto constant_limit = limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE;
-		auto offset_type = limit.offset_val.Type();
-		auto constant_offset = offset_type == LimitNodeType::CONSTANT_VALUE || offset_type == LimitNodeType::UNSET;
-		if (get && constant_limit && constant_offset) {
-			auto &bind_data = get->bind_data->CastNoConst<DatabricksScanBindData>();
-			if (bind_data.limit_clause.empty() && AllFiltersPushed(*get, bind_data)) {
-				bind_data.limit_clause = " LIMIT " + to_string(limit.limit_val.GetConstantValue());
-				if (offset_type == LimitNodeType::CONSTANT_VALUE && limit.offset_val.GetConstantValue() > 0) {
-					bind_data.limit_clause += " OFFSET " + to_string(limit.offset_val.GetConstantValue());
-				}
-				op = std::move(op->children[0]);
-				return;
-			}
-		}
+		bind_data.order_by_clause = order_by;
+		bind_data.limit_clause = LimitSql(top_n.limit, top_n.offset);
+		get->function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
+		return true;
+	}
+	auto &limit = op.Cast<LogicalLimit>();
+	auto has_offset = limit.offset_val.Type() != LimitNodeType::UNSET;
+	if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+	    (has_offset && limit.offset_val.Type() != LimitNodeType::CONSTANT_VALUE)) {
+		return false;
+	}
+	bind_data.limit_clause =
+	    LimitSql(limit.limit_val.GetConstantValue(), has_offset ? limit.offset_val.GetConstantValue() : 0);
+	return true;
+}
+
+static void PushLimits(unique_ptr<LogicalOperator> &op) {
+	if (TryPushLimit(*op)) {
+		op = std::move(op->children[0]);
+		return;
 	}
 	for (auto &child : op->children) {
-		OptimizeRecursive(child, order_pushdown);
+		PushLimits(child);
 	}
 }
 
 void DatabricksOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-	auto order_pushdown = DatabricksSettingBool(input.context, "dbx_order_pushdown", true);
-	OptimizeRecursive(plan, order_pushdown);
+	if (DatabricksSetting<bool>(input.context, "dbx_order_pushdown")) {
+		PushLimits(plan);
+	}
 }
 
 } // namespace duckdb

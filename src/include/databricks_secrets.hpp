@@ -11,10 +11,9 @@ public:
 	static constexpr const char *DEFAULT_SECRET_NAME = "__default_databricks";
 
 	static SecretType CreateType();
-	static unique_ptr<BaseSecret> CreateFunction(ClientContext &context, CreateSecretInput &input);
-	static void SetSecretParameters(CreateSecretFunction &function);
-	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &context, const string &secret_name);
-	static void ApplySecret(const SecretEntry &entry, DatabricksConfig &config);
+	static CreateSecretFunction CreateFunction();
+	//! The options of the named secret. An empty name means the default secret, which may be missing.
+	static DatabricksConfig Load(ClientContext &context, const string &secret_name);
 };
 
 } // namespace duckdb

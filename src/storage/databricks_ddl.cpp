@@ -48,15 +48,15 @@ static string ColumnSql(ClientContext &context, const ColumnDefinition &column, 
 }
 
 //! The column an ALTER COLUMN names. Struct field paths are not supported.
-static const Identifier &AlteredColumn(const vector<Identifier> &column_path) {
+static string AlteredColumn(const vector<Identifier> &column_path) {
 	if (column_path.size() != 1) {
 		throw NotImplementedException(
 		    "Altering a struct field is not supported for Databricks tables; use databricks_execute()");
 	}
-	return column_path[0];
+	return DatabricksQuoteIdentifier(column_path[0]);
 }
 
-static string CreateTableSql(ClientContext &context, const DatabricksCatalog &catalog, const string &schema,
+static string CreateTableSql(ClientContext &context, const DatabricksCatalog &catalog, const Identifier &schema,
                              CreateTableInfo &info) {
 	if (info.temporary) {
 		throw NotImplementedException("Temporary tables are not supported for Databricks; use databricks_execute()");
@@ -122,28 +122,24 @@ static string CreateTableSql(ClientContext &context, const DatabricksCatalog &ca
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		sql += "IF NOT EXISTS ";
 	}
-	sql += DatabricksQualifiedName(catalog.GetConfig().catalog, schema, info.GetTableName().GetIdentifierName()) +
-	       " (" + StringUtil::Join(columns, ", ") + ") TBLPROPERTIES ('delta.columnMapping.mode' = 'name'";
+	sql += DatabricksQualifiedName(catalog.GetConfig().catalog, schema, info.GetTableName()) + " (" +
+	       StringUtil::Join(columns, ", ") + ") TBLPROPERTIES ('delta.columnMapping.mode' = 'name'";
 	if (any_default) {
 		sql += ", 'delta.feature.allowColumnDefaults' = 'supported'";
 	}
-	sql += ")";
-	return sql;
-}
-
-static void Run(ClientContext &context, DatabricksCatalog &catalog, const string &sql) {
-	catalog.ExecuteWrite(context, sql, catalog.DefaultSchemaName());
+	return sql + ")";
 }
 
 void DatabricksDdl::CreateSchema(ClientContext &context, DatabricksCatalog &catalog, CreateSchemaInfo &info) {
+	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+		throw NotImplementedException("CREATE OR REPLACE SCHEMA is not supported; use databricks_execute()");
+	}
 	string sql = "CREATE SCHEMA ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		sql += "IF NOT EXISTS ";
-	} else if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
-		throw NotImplementedException("CREATE OR REPLACE SCHEMA is not supported; use databricks_execute()");
 	}
 	sql += DatabricksQuoteIdentifier(catalog.GetConfig().catalog) + "." + DatabricksQuoteIdentifier(info.SchemaName());
-	Run(context, catalog, sql);
+	catalog.ExecuteWrite(context, sql, catalog.DefaultSchemaName());
 	catalog.ClearCache();
 }
 
@@ -152,105 +148,83 @@ void DatabricksDdl::DropSchema(ClientContext &context, DatabricksCatalog &catalo
 	if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
 		sql += "IF EXISTS ";
 	}
-	auto &schema_name = info.GetQualifiedName().Name().GetIdentifierName();
-	sql += DatabricksQuoteIdentifier(catalog.GetConfig().catalog) + "." + DatabricksQuoteIdentifier(schema_name);
+	auto &schema = info.GetQualifiedName().Name();
+	sql += DatabricksQuoteIdentifier(catalog.GetConfig().catalog) + "." + DatabricksQuoteIdentifier(schema);
 	if (info.cascade) {
 		sql += " CASCADE";
 	}
-	Run(context, catalog, sql);
-	catalog.EraseSchema(schema_name);
+	catalog.ExecuteWrite(context, sql, catalog.DefaultSchemaName());
+	catalog.EraseSchema(schema);
 }
 
-void DatabricksDdl::CreateTable(ClientContext &context, DatabricksCatalog &catalog, const string &schema,
+void DatabricksDdl::CreateTable(ClientContext &context, DatabricksCatalog &catalog, const Identifier &schema,
                                 CreateTableInfo &info) {
-	Run(context, catalog, CreateTableSql(context, catalog, schema, info));
+	catalog.ExecuteWrite(context, CreateTableSql(context, catalog, schema, info), schema.GetIdentifierName());
 	catalog.InvalidateTables(schema);
 }
 
-void DatabricksDdl::DropTable(ClientContext &context, DatabricksCatalog &catalog, const string &schema,
-                              DropInfo &info) {
+void DatabricksDdl::DropTable(ClientContext &context, DatabricksCatalog &catalog, const Identifier &schema,
+                              const Identifier &table, OnEntryNotFound if_not_found) {
 	string sql = "DROP TABLE ";
-	if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+	if (if_not_found == OnEntryNotFound::RETURN_NULL) {
 		sql += "IF EXISTS ";
 	}
-	auto &table_name = info.GetQualifiedName().Name().GetIdentifierName();
-	sql += DatabricksQualifiedName(catalog.GetConfig().catalog, schema, table_name);
-	Run(context, catalog, sql);
-	catalog.EraseTable(schema, table_name);
+	sql += DatabricksQualifiedName(catalog.GetConfig().catalog, schema, table);
+	catalog.ExecuteWrite(context, sql, schema.GetIdentifierName());
+	catalog.EraseTable(schema, table);
 }
 
-void DatabricksDdl::Alter(ClientContext &context, DatabricksCatalog &catalog, const string &schema, AlterInfo &info) {
-	if (info.type != AlterType::ALTER_TABLE) {
-		throw NotImplementedException("ALTER %s is not supported for Databricks; use databricks_execute()",
-		                              EnumUtil::ToString(info.type));
-	}
-	auto &table = info.Cast<AlterTableInfo>();
-	auto qualified = DatabricksQualifiedName(catalog.GetConfig().catalog, schema,
-	                                         info.GetQualifiedName().Name().GetIdentifierName());
-	string sql;
-	switch (table.alter_table_type) {
+//! What follows ALTER TABLE <name>
+static string AlterTableAction(ClientContext &context, AlterTableInfo &info) {
+	switch (info.alter_table_type) {
 	case AlterTableType::ADD_COLUMN: {
-		auto &add = table.Cast<AddColumnInfo>();
-		sql = "ALTER TABLE " + qualified + " ADD COLUMN " + ColumnSql(context, add.new_column, false);
+		auto &add = info.Cast<AddColumnInfo>();
 		if (add.if_column_not_exists) {
 			throw NotImplementedException("ADD COLUMN IF NOT EXISTS is not supported; use databricks_execute()");
 		}
-		break;
+		return "ADD COLUMN " + ColumnSql(context, add.new_column, false);
 	}
 	case AlterTableType::REMOVE_COLUMN: {
-		auto &drop = table.Cast<RemoveColumnInfo>();
-		sql = "ALTER TABLE " + qualified + " DROP COLUMN ";
-		if (drop.if_column_exists) {
-			sql += "IF EXISTS ";
-		}
-		sql += DatabricksQuoteIdentifier(drop.removed_column);
-		break;
+		auto &drop = info.Cast<RemoveColumnInfo>();
+		return string("DROP COLUMN ") + (drop.if_column_exists ? "IF EXISTS " : "") +
+		       DatabricksQuoteIdentifier(drop.removed_column);
 	}
 	case AlterTableType::RENAME_COLUMN: {
-		auto &rename = table.Cast<RenameColumnInfo>();
-		sql = "ALTER TABLE " + qualified + " RENAME COLUMN " + DatabricksQuoteIdentifier(rename.old_name) + " TO " +
-		      DatabricksQuoteIdentifier(rename.new_name);
-		break;
+		auto &rename = info.Cast<RenameColumnInfo>();
+		return "RENAME COLUMN " + DatabricksQuoteIdentifier(rename.old_name) + " TO " +
+		       DatabricksQuoteIdentifier(rename.new_name);
 	}
-	case AlterTableType::RENAME_TABLE: {
-		auto &rename = table.Cast<RenameTableInfo>();
-		sql = "ALTER TABLE " + qualified + " RENAME TO " + DatabricksQuoteIdentifier(rename.new_table_name);
-		break;
-	}
-	case AlterTableType::SET_NOT_NULL: {
-		auto &set = table.Cast<SetNotNullInfo>();
-		sql = "ALTER TABLE " + qualified + " ALTER COLUMN " +
-		      DatabricksQuoteIdentifier(AlteredColumn(set.column_path)) + " SET NOT NULL";
-		break;
-	}
-	case AlterTableType::DROP_NOT_NULL: {
-		auto &drop = table.Cast<DropNotNullInfo>();
-		sql = "ALTER TABLE " + qualified + " ALTER COLUMN " +
-		      DatabricksQuoteIdentifier(AlteredColumn(drop.column_path)) + " DROP NOT NULL";
-		break;
-	}
+	case AlterTableType::RENAME_TABLE:
+		return "RENAME TO " + DatabricksQuoteIdentifier(info.Cast<RenameTableInfo>().new_table_name);
+	case AlterTableType::SET_NOT_NULL:
+		return "ALTER COLUMN " + AlteredColumn(info.Cast<SetNotNullInfo>().column_path) + " SET NOT NULL";
+	case AlterTableType::DROP_NOT_NULL:
+		return "ALTER COLUMN " + AlteredColumn(info.Cast<DropNotNullInfo>().column_path) + " DROP NOT NULL";
 	case AlterTableType::SET_DEFAULT: {
-		auto &set = table.Cast<SetDefaultInfo>();
-		sql = "ALTER TABLE " + qualified + " ALTER COLUMN " + DatabricksQuoteIdentifier(AlteredColumn(set.column_path));
+		auto &set = info.Cast<SetDefaultInfo>();
+		auto column = "ALTER COLUMN " + AlteredColumn(set.column_path);
 		if (!set.expression) {
-			sql += " DROP DEFAULT";
-		} else {
-			sql += " SET DEFAULT " + RenderDefault(context, *set.expression, LogicalType::INVALID);
+			return column + " DROP DEFAULT";
 		}
-		break;
+		return column + " SET DEFAULT " + RenderDefault(context, *set.expression, LogicalType::INVALID);
 	}
 	case AlterTableType::ALTER_COLUMN_TYPE: {
-		auto &change = table.Cast<ChangeColumnTypeInfo>();
-		sql = "ALTER TABLE " + qualified + " ALTER COLUMN " +
-		      DatabricksQuoteIdentifier(AlteredColumn(change.column_path)) + " TYPE " +
-		      DatabricksLiteral::TypeName(change.target_type);
-		break;
+		auto &change = info.Cast<ChangeColumnTypeInfo>();
+		return "ALTER COLUMN " + AlteredColumn(change.column_path) + " TYPE " +
+		       DatabricksLiteral::TypeName(change.target_type);
 	}
 	default:
 		throw NotImplementedException(
 		    "This ALTER TABLE is not supported for Databricks tables; use databricks_execute()");
 	}
-	Run(context, catalog, sql);
+}
+
+void DatabricksDdl::Alter(ClientContext &context, DatabricksCatalog &catalog, const Identifier &schema,
+                          AlterTableInfo &info) {
+	auto table = DatabricksQualifiedName(catalog.GetConfig().catalog, schema, info.GetQualifiedName().Name());
+	// The new name of a renamed table is resolved in the statement's schema
+	catalog.ExecuteWrite(context, "ALTER TABLE " + table + " " + AlterTableAction(context, info),
+	                     schema.GetIdentifierName());
 	catalog.InvalidateTables(schema);
 }
 

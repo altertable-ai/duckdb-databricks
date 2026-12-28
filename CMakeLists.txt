@@ -11,21 +11,21 @@ find_package(CURL REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(Arrow CONFIG REQUIRED)
 
-include_directories(src/include)
-add_subdirectory(src)
-
-# Object libraries compile their own sources, so they need the third-party
-# include paths. Linking them PRIVATE does not replace the LINK_ONLY link on the
-# extension.
-target_link_libraries(
-  databricks_ext
-  PRIVATE
+set(DATABRICKS_LINK_LIBS
     CURL::libcurl
     OpenSSL::SSL
     OpenSSL::Crypto
     nlohmann_json::nlohmann_json
     "$<IF:$<BOOL:${ARROW_BUILD_STATIC}>,Arrow::arrow_static,Arrow::arrow_shared>"
 )
+
+include_directories(src/include)
+add_subdirectory(src)
+
+# Object libraries compile their own sources, so they need the third-party
+# include paths. Linking them PRIVATE does not replace the LINK_ONLY link on the
+# extension.
+target_link_libraries(databricks_ext PRIVATE ${DATABRICKS_LINK_LIBS})
 
 # clang-tidy invokes Clang, which rejects this GCC flag.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT CLANG_TIDY)
@@ -37,13 +37,7 @@ endif()
 build_static_extension(${TARGET_NAME} ${ALL_OBJECT_FILES})
 build_loadable_extension(${TARGET_NAME} " " ${ALL_OBJECT_FILES})
 
-set(DATABRICKS_LINK_LIBS
-    CURL::libcurl
-    OpenSSL::SSL
-    OpenSSL::Crypto
-    nlohmann_json::nlohmann_json
-    "$<IF:$<BOOL:${ARROW_BUILD_STATIC}>,Arrow::arrow_static,Arrow::arrow_shared>"
-)
+# The object library only compiles, so it does not need the system libraries.
 if(WIN32)
   list(APPEND DATABRICKS_LINK_LIBS ws2_32 crypt32)
 endif()

@@ -2,7 +2,6 @@ add_library(
   databricks_ext_storage OBJECT
   databricks_catalog.cpp
   databricks_catalog_set.cpp
-  databricks_clear_cache.cpp
   databricks_ddl.cpp
   databricks_dml.cpp
   databricks_insert.cpp

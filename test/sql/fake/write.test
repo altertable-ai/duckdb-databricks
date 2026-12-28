@@ -21,7 +21,7 @@ statement ok
 CREATE TABLE db.widgets (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR DEFAULT 'x');
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, 'delta.columnMapping.mode') AND contains(statement, 'allowColumnDefaults') AND contains(statement, 'PRIMARY KEY') AND contains(statement, 'NOT NULL');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'delta.columnMapping.mode') AND contains(statement, 'allowColumnDefaults') AND contains(statement, 'PRIMARY KEY') AND contains(statement, 'NOT NULL');
 ----
 true
 
@@ -52,7 +52,7 @@ SELECT name FROM db.widgets WHERE id = 5;
 a'b
 
 query I
-SELECT count(*) > 0 FROM databricks_query('db', '__recorded__') WHERE contains(statement, 'INSERT INTO `main`.`sales`.`widgets`') AND contains(statement, e'a\\\'b');
+SELECT count(*) > 0 FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'INSERT INTO `main`.`sales`.`widgets`') AND contains(statement, e'a\\\'b');
 ----
 true
 
@@ -63,12 +63,12 @@ statement ok
 INSERT INTO db.widgets (id, name) VALUES (6, 'east'), (7, 'west');
 
 query I
-SELECT count(*) FROM databricks_query('db', '__recorded__') WHERE contains(statement, '(6,') AND NOT contains(statement, '(7,');
+SELECT count(*) FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, '(6,') AND NOT contains(statement, '(7,');
 ----
 1
 
 query I
-SELECT count(*) FROM databricks_query('db', '__recorded__') WHERE contains(statement, '(7,') AND NOT contains(statement, '(6,');
+SELECT count(*) FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, '(7,') AND NOT contains(statement, '(6,');
 ----
 1
 
@@ -97,3 +97,111 @@ statement error
 SELECT * FROM db.widgets;
 ----
 does not exist
+
+statement ok
+RESET dbx_insert_max_statement_bytes;
+
+foreach bad_size 0 16777217 NULL
+
+statement error
+SET dbx_insert_max_statement_bytes=${bad_size};
+----
+must be between 1 and 16777216
+
+endloop
+
+# CREATE TABLE AS
+query I
+CREATE TABLE db.copied AS SELECT i::INTEGER AS id, 'n' || i AS name FROM range(5) t(i);
+----
+5
+
+query II
+SELECT count(*), max(name) FROM db.copied;
+----
+5	n4
+
+statement ok
+CREATE TABLE IF NOT EXISTS db.copied AS SELECT 9 AS id, 'z' AS name;
+
+query I
+SELECT count(*) FROM db.copied;
+----
+5
+
+query I
+CREATE TABLE db.empty_copy AS SELECT 1::INTEGER AS id WHERE false;
+----
+0
+
+query I
+SELECT count(*) FROM db.empty_copy;
+----
+0
+
+# A source that fails leaves no table behind
+statement error
+CREATE TABLE db.failed AS SELECT error('bad row')::INTEGER AS id;
+----
+bad row
+
+statement ok
+ALTER TABLE db.copied ADD COLUMN extra VARCHAR;
+
+statement ok
+ALTER TABLE db.copied RENAME COLUMN extra TO renamed;
+
+statement ok
+ALTER TABLE db.copied DROP COLUMN renamed;
+
+query I
+SELECT string_agg(column_name, ',' ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'db' AND table_name = 'copied';
+----
+id,name
+
+# The renamed table stays in its schema
+statement ok
+ATTACH 'main' AS whole (TYPE databricks, SECRET dbx);
+
+statement ok
+ALTER TABLE whole.sales.copied RENAME TO moved;
+
+query I
+SELECT count(*) FROM whole.sales.moved;
+----
+5
+
+statement ok
+DROP SCHEMA whole.extra;
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'whole' AND schema_name = 'extra';
+----
+0
+
+statement ok
+DROP TABLE whole.sales.moved;
+
+statement ok
+CALL databricks_clear_cache();
+
+statement ok
+DROP TABLE db.empty_copy;
+
+# The warehouse fills in columns the INSERT does not list, and listed ones can be in any order
+statement ok
+CREATE TABLE db.ordered (a INTEGER DEFAULT 7, b VARCHAR, c INTEGER);
+
+query I
+INSERT INTO db.ordered (c, b) SELECT i, 'b' || i FROM range(1, 3) t(i);
+----
+2
+
+query III
+SELECT * FROM db.ordered ORDER BY c;
+----
+7	b1	1
+7	b2	2
+
+statement ok
+DROP TABLE db.ordered;

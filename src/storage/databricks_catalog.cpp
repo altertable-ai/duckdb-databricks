@@ -1,5 +1,6 @@
 #include "storage/databricks_catalog.hpp"
 
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -18,28 +19,26 @@
 #include "storage/databricks_dml.hpp"
 #include "storage/databricks_insert.hpp"
 #include "storage/databricks_schema_entry.hpp"
-#include "storage/databricks_table_entry.hpp"
 #include "storage/databricks_transaction.hpp"
 
 namespace duckdb {
 
-DatabricksCatalog::DatabricksCatalog(AttachedDatabase &db, DatabricksConfig config_p, DatabricksAttachOptions options_p,
+DatabricksCatalog::DatabricksCatalog(AttachedDatabase &db, DatabricksConfig config, string attached_schema_p,
                                      ClientContext &context)
-    : Catalog(db), config(std::move(config_p)), options(std::move(options_p)),
-      session(make_shared_ptr<DatabricksSession>(config)), schemas(*this) {
-	config.ValidateAttach();
-	auto catalog_sql = "SELECT catalog_name FROM system.information_schema.catalogs WHERE catalog_name = :catalog";
-	auto catalogs = session->Execute(context, DatabricksStatementMode::SMALL, catalog_sql, config.catalog,
-	                                 DefaultSchemaName(), {{"catalog", config.catalog}});
+    : Catalog(db), attached_schema(std::move(attached_schema_p)),
+      session(make_shared_ptr<DatabricksSession>(std::move(config))), schemas(*this) {
+	auto &name = GetConfig().catalog;
+	auto catalogs =
+	    session->Execute(context, DatabricksStatementMode::SMALL,
+	                     "SELECT catalog_name FROM system.information_schema.catalogs WHERE catalog_name = :catalog",
+	                     DefaultSchemaName(), {{"catalog", name}});
 	if (catalogs.rows.empty()) {
-		throw BinderException("Databricks catalog \"%s\" was not found", config.catalog);
+		throw BinderException("Databricks catalog \"%s\" was not found", name);
 	}
-	auto requested_schema = options.schema;
-	if (!requested_schema.empty()) {
-		schemas.LoadInitial(context);
-		if (!schemas.Contains(requested_schema)) {
-			throw BinderException("Databricks schema \"%s\" was not found in catalog \"%s\"", requested_schema,
-			                      config.catalog);
+	if (!attached_schema.empty()) {
+		schemas.Load(context);
+		if (!schemas.Find(Identifier(attached_schema))) {
+			throw BinderException("Databricks schema \"%s\" was not found in catalog \"%s\"", attached_schema, name);
 		}
 	}
 }
@@ -59,13 +58,12 @@ DatabricksCatalog &DatabricksCatalog::GetAttachedDatabase(ClientContext &context
 	return catalog.Cast<DatabricksCatalog>();
 }
 
-void DatabricksCatalog::Initialize(bool load_builtin) {
-	(void)load_builtin;
+void DatabricksCatalog::Initialize(bool) {
 }
 
 optional_ptr<CatalogEntry> DatabricksCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
 	DatabricksDdl::CreateSchema(transaction.GetContext(), *this, info);
-	return schemas.GetEntry(transaction.GetContext(), info.SchemaName().GetIdentifierName());
+	return schemas.GetEntry(transaction.GetContext(), info.SchemaName());
 }
 
 void DatabricksCatalog::DropSchema(ClientContext &context, DropInfo &info) {
@@ -79,13 +77,13 @@ void DatabricksCatalog::ScanSchemas(ClientContext &context, std::function<void(S
 optional_ptr<SchemaCatalogEntry> DatabricksCatalog::LookupSchema(CatalogTransaction transaction,
                                                                  const EntryLookupInfo &schema_lookup,
                                                                  OnEntryNotFound if_not_found) {
-	auto entry = schemas.GetEntry(transaction.GetContext(), schema_lookup.GetEntryName());
+	auto entry = schemas.GetEntry(transaction.GetContext(), Identifier(schema_lookup.GetEntryName()));
 	if (!entry) {
 		if (if_not_found == OnEntryNotFound::RETURN_NULL) {
 			return nullptr;
 		}
 		throw BinderException("Databricks schema \"%s\" was not found in catalog \"%s\"", schema_lookup.GetEntryName(),
-		                      config.catalog);
+		                      GetConfig().catalog);
 	}
 	return &entry->Cast<SchemaCatalogEntry>();
 }
@@ -99,7 +97,7 @@ void DatabricksCatalog::ThrowIfReadOnly() const {
 DatabricksStatementResult DatabricksCatalog::ExecuteWrite(ClientContext &context, const string &sql,
                                                           const string &schema) {
 	ThrowIfReadOnly();
-	auto result = session->Execute(context, DatabricksStatementMode::SMALL, sql, config.catalog, schema, {});
+	auto result = session->Execute(context, DatabricksStatementMode::SMALL, sql, schema);
 	DatabricksTransaction::Get(context, *this).MarkWritten();
 	return result;
 }
@@ -108,49 +106,43 @@ void DatabricksCatalog::ClearCache() {
 	schemas.ClearEntries();
 }
 
-void DatabricksCatalog::EraseSchema(const string &schema_name) {
+void DatabricksCatalog::EraseSchema(const Identifier &schema_name) {
 	schemas.Erase(schema_name);
 }
 
-void DatabricksCatalog::EraseTable(const string &schema_name, const string &table_name) {
-	auto owner = schemas.GetEntryOwner(schema_name);
-	if (!owner) {
-		return;
+void DatabricksCatalog::EraseTable(const Identifier &schema_name, const Identifier &table_name) {
+	auto schema = schemas.Find(schema_name);
+	if (schema) {
+		schema->Cast<DatabricksSchemaEntry>().Tables().Erase(table_name);
 	}
-	owner->Cast<DatabricksSchemaEntry>().EraseTable(table_name);
 }
 
-void DatabricksCatalog::NoteAttachedSchema(string canonical_name) {
-	options.schema = std::move(canonical_name);
-}
-
-void DatabricksCatalog::InvalidateTables(const string &schema_name) {
-	auto owner = schemas.GetEntryOwner(schema_name);
-	if (!owner) {
-		return;
+void DatabricksCatalog::InvalidateTables(const Identifier &schema_name) {
+	auto schema = schemas.Find(schema_name);
+	if (schema) {
+		schema->Cast<DatabricksSchemaEntry>().Tables().ClearEntries();
 	}
-	owner->Cast<DatabricksSchemaEntry>().InvalidateTables();
 }
 
 void DatabricksCatalog::RetireEntries(vector<shared_ptr<CatalogEntry>> entries) {
 	GetAttached().GetTransactionManager().Cast<DatabricksTransactionManager>().RetireEntries(std::move(entries));
 }
 
-shared_ptr<CatalogEntry> DatabricksCatalog::GetSchemaEntryOwner(const string &name) {
-	return schemas.GetEntryOwner(name);
-}
-
 [[noreturn]] static void ThrowWriteNotImplemented(const string &statement) {
 	throw NotImplementedException("%s is not supported for Databricks tables; use databricks_execute()", statement);
 }
 
-PhysicalOperator &DatabricksCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
+PhysicalOperator &DatabricksCatalog::PlanCreateTableAs(ClientContext &, PhysicalPlanGenerator &planner,
                                                        LogicalCreateTable &op, PhysicalOperator &plan) {
-	(void)context;
 	ThrowIfReadOnly();
 	auto create_info = unique_ptr_cast<CreateInfo, CreateTableInfo>(std::move(op.info->base));
-	auto &insert =
-	    planner.Make<DatabricksInsert>(op, *this, op.schema.name.GetIdentifierName(), std::move(create_info));
+	vector<DatabricksInsertColumn> columns;
+	for (auto &column : create_info->columns.Logical()) {
+		columns.push_back({column.Name(), columns.size()});
+	}
+	auto table_name = create_info->GetTableName();
+	auto &insert = planner.Make<DatabricksInsert>(op, *this, op.schema.name, std::move(table_name), std::move(columns),
+	                                              std::move(create_info));
 	insert.children.push_back(plan);
 	return insert;
 }
@@ -168,18 +160,14 @@ PhysicalOperator &DatabricksCatalog::PlanInsert(ClientContext &, PhysicalPlanGen
 	if (!plan) {
 		throw NotImplementedException("INSERT is not supported for Databricks tables; use databricks_execute()");
 	}
-	auto &table = op.table.Cast<DatabricksTableEntry>();
-	auto columns = DatabricksInsert::GetInsertColumns(table, op);
-	auto &insert = planner.Make<DatabricksInsert>(op, table, std::move(columns));
+	auto &insert = planner.Make<DatabricksInsert>(op, *this, op.table.schema.name, op.table.name,
+	                                              DatabricksInsert::GetInsertColumns(op));
 	insert.children.push_back(*plan);
 	return insert;
 }
 PhysicalOperator &DatabricksCatalog::PlanDelete(ClientContext &, PhysicalPlanGenerator &planner, LogicalDelete &op) {
 	ThrowIfReadOnly();
-	auto &table = op.table.Cast<DatabricksTableEntry>();
-	auto sql = DatabricksDml::DeleteSql(op);
-	return planner.Make<DatabricksDml>(op, GetName().GetIdentifierName(), table.schema.name.GetIdentifierName(),
-	                                   std::move(sql));
+	return planner.Make<DatabricksDml>(op, *this, op.table.schema.name, DatabricksDml::DeleteSql(op));
 }
 PhysicalOperator &DatabricksCatalog::PlanDelete(ClientContext &, PhysicalPlanGenerator &, LogicalDelete &,
                                                 PhysicalOperator &) {
@@ -187,10 +175,7 @@ PhysicalOperator &DatabricksCatalog::PlanDelete(ClientContext &, PhysicalPlanGen
 }
 PhysicalOperator &DatabricksCatalog::PlanUpdate(ClientContext &, PhysicalPlanGenerator &planner, LogicalUpdate &op) {
 	ThrowIfReadOnly();
-	auto &table = op.table.Cast<DatabricksTableEntry>();
-	auto sql = DatabricksDml::UpdateSql(op);
-	return planner.Make<DatabricksDml>(op, GetName().GetIdentifierName(), table.schema.name.GetIdentifierName(),
-	                                   std::move(sql));
+	return planner.Make<DatabricksDml>(op, *this, op.table.schema.name, DatabricksDml::UpdateSql(op));
 }
 PhysicalOperator &DatabricksCatalog::PlanUpdate(ClientContext &, PhysicalPlanGenerator &, LogicalUpdate &,
                                                 PhysicalOperator &) {
@@ -212,8 +197,7 @@ unique_ptr<LogicalOperator> DatabricksCatalog::BindAlterAddIndex(Binder &, Table
 	ThrowWriteNotImplemented("Indexes");
 }
 
-DatabaseSize DatabricksCatalog::GetDatabaseSize(ClientContext &context) {
-	(void)context;
+DatabaseSize DatabricksCatalog::GetDatabaseSize(ClientContext &) {
 	return DatabaseSize();
 }
 

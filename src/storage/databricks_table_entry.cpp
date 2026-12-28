@@ -8,18 +8,14 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "storage/databricks_catalog.hpp"
-#include "storage/databricks_schema_entry.hpp"
 
 namespace duckdb {
 
 DatabricksTableEntry::DatabricksTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
-                                           vector<DatabricksColumn> columns_p, string table_type_p,
-                                           string column_collision_p)
+                                           vector<DatabricksColumn> columns_p, string column_collision_p)
     : TableCatalogEntry(catalog, schema, info), column_list(std::move(info.columns)), columns(std::move(columns_p)),
-      table_type(std::move(table_type_p)), column_collision(std::move(column_collision_p)) {
+      column_collision(std::move(column_collision_p)) {
 }
-
-const Identifier DatabricksTableEntry::USER_ASSIGNMENT_ALIAS("databricks_user_assignment");
 
 void DatabricksTableEntry::ThrowIfColumnsCollide() const {
 	if (column_collision.empty()) {
@@ -30,25 +26,19 @@ void DatabricksTableEntry::ThrowIfColumnsCollide() const {
 	                            schema.name.GetIdentifierName(), name.GetIdentifierName(), column_collision);
 }
 
-unique_ptr<BaseStatistics> DatabricksTableEntry::GetStatistics(ClientContext &context, column_t column_id) {
-	(void)context;
-	(void)column_id;
+unique_ptr<BaseStatistics> DatabricksTableEntry::GetStatistics(ClientContext &, column_t) {
 	return nullptr;
 }
 
 TableFunction DatabricksTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	ThrowIfColumnsCollide();
 	auto result = make_uniq<DatabricksScanBindData>();
-	auto &dbx_catalog = catalog.Cast<DatabricksCatalog>();
-	result->session = dbx_catalog.GetSession();
-	result->schema_lifetime = dbx_catalog.GetSchemaEntryOwner(schema.name.GetIdentifierName());
-	result->table_lifetime = schema.Cast<DatabricksSchemaEntry>().GetTableOwner(name.GetIdentifierName());
-	result->table_entry = result->table_lifetime ? &result->table_lifetime->Cast<TableCatalogEntry>() : this;
-	result->catalog = dbx_catalog.GetConfig().catalog;
+	result->session = catalog.Cast<DatabricksCatalog>().GetSession();
+	result->table_entry = this;
 	result->schema = schema.name.GetIdentifierName();
 	result->table = name.GetIdentifierName();
 	result->columns = columns;
-	result->filter_pushdown = DatabricksSettingBool(context, "dbx_filter_pushdown", true);
+	result->filter_pushdown = DatabricksSetting<bool>(context, "dbx_filter_pushdown");
 	bind_data = std::move(result);
 	return DatabricksScanFunction();
 }
@@ -64,8 +54,7 @@ unique_ptr<Expression> DatabricksTableEntry::GetDefaultExpressionForColumn(Clien
 	return expr;
 }
 
-TableStorageInfo DatabricksTableEntry::GetStorageInfo(ClientContext &context) {
-	(void)context;
+TableStorageInfo DatabricksTableEntry::GetStorageInfo(ClientContext &) {
 	return TableStorageInfo();
 }
 

@@ -21,7 +21,7 @@ The first metadata lookup starts the warehouse. A serverless warehouse is usuall
 
 ## Reading
 
-Scans project the columns DuckDB needs. `COUNT(*)` asks the warehouse for `1` and uses the row count.
+Scans project the columns DuckDB needs. `COUNT(*)` asks the warehouse for one `NULL` per row and counts the rows.
 
 ```sql
 SELECT * FROM databricks_query('db', 'SELECT * FROM main.sales.orders TABLESAMPLE (1 PERCENT)');
@@ -63,13 +63,15 @@ Filters, `LIMIT`, and `ORDER BY ... LIMIT` are sent to the warehouse when `dbx_f
 | Setting                          | Default    |                                                                                  |
 | -------------------------------- | ---------- | -------------------------------------------------------------------------------- |
 | `dbx_filter_pushdown`            | `true`     | Send filters to the warehouse                                                    |
-| `dbx_order_pushdown`             | `true`     | Send `ORDER BY ... LIMIT` to the warehouse                                       |
+| `dbx_order_pushdown`             | `true`     | Send `LIMIT` and `ORDER BY ... LIMIT` to the warehouse                           |
 | `dbx_insert_max_statement_bytes` | `12582912` | Maximum text of one `INSERT`. Hard cap 16 MiB                                    |
 | `dbx_http_timeout_ms`            | `60000`    | Per-request HTTP timeout                                                         |
 | `dbx_http_retries`               | `5`        | Retries for HTTP 429, 503, and connection errors                                 |
 | `dbx_statement_timeout_ms`       | `0`        | Cancel a statement that is still running after this many milliseconds. `0` waits |
 | `dbx_ca_cert`                    | `system`   | PEM bundle to trust                                                              |
 | `dbx_debug_show_queries`         | `false`    | Print each statement text and id                                                 |
+
+A statement whose connection fails after it was sent is not sent again, because the warehouse may have run it. A canceled query also cancels its statement in the warehouse.
 
 Secrets redact `TOKEN` and `CLIENT_SECRET`. Errors name the HTTP step (`auth`, `submit`, `poll`, `chunk download`) and do not include authorization headers or the query string of a presigned URL.
 

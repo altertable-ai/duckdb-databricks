@@ -5,21 +5,18 @@
 namespace duckdb {
 
 struct DatabricksConfig {
-	string scheme = "https";
-	string host;
+	//! scheme://host, without a trailing slash
+	string base_url;
 	string warehouse_id;
 	string catalog;
 	string token;
 	string client_id;
 	string client_secret;
-	bool oauth = false;
 
-	void SetHost(string raw);
+	//! Accepts a hostname or a workspace URL. The scheme defaults to https, and any path is dropped.
+	void SetHost(string host);
 	void ValidateAuth() const;
 	void ValidateAttach() const;
-	string BaseUrl() const;
-	//! Thread-local curl handles are keyed by this, one per attached database
-	string Identity() const;
 };
 
 } // namespace duckdb

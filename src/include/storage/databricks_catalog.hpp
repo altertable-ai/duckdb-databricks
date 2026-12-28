@@ -7,15 +7,10 @@
 
 namespace duckdb {
 
-struct DatabricksAttachOptions {
-	//! Empty means every schema except information_schema, and the default schema name is "default"
-	string schema;
-};
-
 class DatabricksCatalog : public Catalog {
 public:
-	DatabricksCatalog(AttachedDatabase &db, DatabricksConfig config, DatabricksAttachOptions options,
-	                  ClientContext &context);
+	//! attached_schema is the only schema to expose. Empty means every schema except information_schema.
+	DatabricksCatalog(AttachedDatabase &db, DatabricksConfig config, string attached_schema, ClientContext &context);
 	~DatabricksCatalog() override;
 
 	static constexpr const char *CATALOG_TYPE = "databricks";
@@ -24,10 +19,10 @@ public:
 	                                              const string &function_name);
 
 	const DatabricksConfig &GetConfig() const {
-		return config;
+		return session->Config();
 	}
-	const DatabricksAttachOptions &GetAttachOptions() const {
-		return options;
+	const string &GetAttachedSchema() const {
+		return attached_schema;
 	}
 	shared_ptr<DatabricksSession> GetSession() {
 		return session;
@@ -36,21 +31,19 @@ public:
 	//! Runs SQL, then records that this transaction wrote to the warehouse.
 	DatabricksStatementResult ExecuteWrite(ClientContext &context, const string &sql, const string &schema);
 	void ClearCache();
-	//! Drop cached tables for one schema. The schema list stays.
-	void InvalidateTables(const string &schema_name);
-	void EraseSchema(const string &schema_name);
-	void EraseTable(const string &schema_name, const string &table_name);
-	//! ATTACH SCHEMA matched a warehouse schema under a different spelling.
-	void NoteAttachedSchema(string canonical_name);
+	//! Lists the tables of one schema again on their next use. The schema list stays.
+	void InvalidateTables(const Identifier &schema_name);
+	void EraseSchema(const Identifier &schema_name);
+	void EraseTable(const Identifier &schema_name, const Identifier &table_name);
+	//! Keeps entries alive until every transaction that could have seen them has ended
 	void RetireEntries(vector<shared_ptr<CatalogEntry>> entries);
-	shared_ptr<CatalogEntry> GetSchemaEntryOwner(const string &name);
 
 	void Initialize(bool load_builtin) override;
 	string GetCatalogType() override {
 		return CATALOG_TYPE;
 	}
 	string DefaultSchemaName() const {
-		return options.schema.empty() ? "default" : options.schema;
+		return attached_schema.empty() ? "default" : attached_schema;
 	}
 	optional<Identifier> GetDefaultSchema() const override {
 		return Identifier(DefaultSchemaName());
@@ -82,14 +75,13 @@ public:
 		return false;
 	}
 	string GetDBPath() override {
-		return config.BaseUrl() + "/" + config.catalog;
+		return GetConfig().base_url + "/" + GetConfig().catalog;
 	}
 
 private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 
-	DatabricksConfig config;
-	DatabricksAttachOptions options;
+	const string attached_schema;
 	shared_ptr<DatabricksSession> session;
 	DatabricksSchemaSet schemas;
 };

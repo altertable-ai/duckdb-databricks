@@ -12,6 +12,6 @@ struct DatabricksArrowBatch {
 };
 
 //! Decode one Arrow IPC stream into record batches and DuckDB arrow type metadata.
-vector<DatabricksArrowBatch> DatabricksDecodeArrow(ClientContext &context, const string &bytes);
+vector<DatabricksArrowBatch> DatabricksDecodeArrow(ClientContext &context, string bytes);
 
 } // namespace duckdb
