@@ -6,16 +6,27 @@ from decimal import Decimal
 
 SETUP = """
 CREATE TABLE `information_schema.schemata` (`schema_name` TEXT STRING PRIMARY KEY, `comment` TEXT STRING);
-INSERT INTO `information_schema.schemata` (schema_name) VALUES ('default'), ('information_schema'), ('sales');
+INSERT INTO `information_schema.schemata` (schema_name) VALUES ('default'), ('information_schema'), ('sales'), ('views');
 CREATE VIEW `information_schema.catalogs` AS SELECT 'main' AS catalog_name;
 CREATE VIEW `information_schema.tables` AS
     SELECT substr(name, 1, instr(name, '.') - 1) AS table_schema, substr(name, instr(name, '.') + 1) AS table_name,
            NULL AS comment, name AS sqlite_name
     FROM sqlite_master WHERE type = 'table' AND name LIKE '%.%';
 CREATE VIEW `information_schema.columns` AS
-    SELECT table_schema, table_name, c.name AS column_name, replace(c.type, 'TEXT ', '') AS full_data_type,
+    SELECT table_schema, table_name, c.name AS column_name, iif(listing = 'untyped', NULL, replace(c.type, 'TEXT ', '')) AS full_data_type,
            iif(c.`notnull`, 'NO', 'YES') AS is_nullable, NULL AS comment, c.cid AS ordinal_position
-    FROM `information_schema.tables`, pragma_table_info(sqlite_name) c;
+    FROM `information_schema.tables` JOIN pragma_table_info(sqlite_name) c LEFT JOIN incomplete USING (sqlite_name)
+    WHERE listing IS NOT 'none';
+-- Unity Catalog omits the columns of some views from information_schema ('none') or their types ('untyped')
+CREATE TABLE incomplete (sqlite_name TEXT, listing TEXT);
+INSERT INTO incomplete VALUES
+    ('views.void_repro', 'none'), ('views.untyped_repro', 'untyped'), ('views.unparsable_repro', 'none');
+CREATE TABLE `views.void_repro` (`id` INT, `always_null` VOID);
+INSERT INTO `views.void_repro` VALUES (1, NULL);
+CREATE TABLE `views.untyped_repro` (`id` INT, `always_null` VOID);
+INSERT INTO `views.untyped_repro` VALUES (1, NULL);
+-- DESCRIBE TABLE does not quote field names, so this type cannot be parsed
+CREATE TABLE `views.unparsable_repro` (`s` "STRUCT<first name:STRING>", `always_null` VOID);
 CREATE TABLE recorded (`statement` TEXT STRING);
 CREATE TABLE stats (`token_requests` BIGINT, `cancels` BIGINT);
 INSERT INTO stats VALUES (0, 0);
@@ -66,6 +77,10 @@ class Warehouse:
         if match:
             self.change_schema(*match.groups())
             return [], []
+        if sql.startswith("DESCRIBE TABLE"):
+            rows = [[column[1], column[2].replace("TEXT ", "").lower(), None] for column in self.table_info(sql)]
+            rows += [["", "", ""], ["# Detailed Table Information", "", ""], ["Catalog", "main", ""]]
+            return [("col_name", "STRING"), ("data_type", "STRING"), ("comment", "STRING")], rows
         sql = re.sub(r"RENAME TO `([^`]+)`$", rf"RENAME TO `{schema}.\1`", sql)
         if sql.startswith("UPDATE"):
             sql = re.sub(r"`([^`]+)` = DEFAULT\b", lambda m: f"`{m[1]}` = {self.default(sql, m[1])}", sql)
@@ -90,7 +105,7 @@ class Warehouse:
 
     def table_info(self, sql):
         """(cid, name, type, notnull, default, pk) for each column of the table a translated statement uses"""
-        table = re.search(r"(?:FROM|UPDATE) (?:`([^`]+)`|(\w+))", sql)
+        table = re.search(r"(?:FROM|UPDATE|DESCRIBE TABLE) (?:`([^`]+)`|(\w+))", sql)
         return (
             self.db.execute("SELECT * FROM pragma_table_info(?)", (table[1] or table[2],)).fetchall() if table else []
         )

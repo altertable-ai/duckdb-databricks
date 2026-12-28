@@ -3,6 +3,7 @@
 #include "databricks_types.hpp"
 #include "databricks_utils.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "storage/databricks_catalog.hpp"
@@ -13,6 +14,48 @@ namespace duckdb {
 DatabricksTableSet::DatabricksTableSet(SchemaCatalogEntry &schema, Catalog &catalog)
     : DatabricksCatalogSet(catalog), schema(schema) {
 }
+
+namespace {
+
+struct ListedColumn {
+	DatabricksColumn column;
+	string comment;
+	bool nullable = true;
+};
+
+//! Unity Catalog lists no information_schema.columns rows, or rows without a type, for some views, for example one
+//! with a VOID column. DESCRIBE TABLE still returns their columns. Empty when they cannot be described or parsed,
+//! because one such table must not fail the whole schema.
+vector<ListedColumn> DescribeColumns(ClientContext &context, DatabricksCatalog &catalog, const string &schema_name,
+                                     const string &table_name) {
+	auto sql = "DESCRIBE TABLE " + DatabricksQualifiedName(catalog.GetConfig().catalog, schema_name, table_name);
+	vector<ListedColumn> columns;
+	try {
+		auto result = catalog.GetSession()->Execute(context, DatabricksStatementMode::SMALL, sql, schema_name);
+		for (idx_t row = 0; row < result.rows.size(); row++) {
+			auto name = result.Cell(row, "col_name").value_or(string());
+			if (name.empty() || name[0] == '#') {
+				// The partition and detail sections follow the columns
+				break;
+			}
+			auto type_text = result.Cell(row, "data_type");
+			if (!type_text) {
+				continue;
+			}
+			ListedColumn column;
+			column.column = {name, *type_text, DatabricksTypes::Parse(*type_text)};
+			column.comment = result.Cell(row, "comment").value_or(string());
+			columns.push_back(std::move(column));
+		}
+	} catch (const InterruptException &) {
+		throw;
+	} catch (const std::exception &) {
+		return {};
+	}
+	return columns;
+}
+
+} // namespace
 
 vector<shared_ptr<CatalogEntry>> DatabricksTableSet::LoadEntries(ClientContext &context) {
 	auto &dbx_catalog = catalog.Cast<DatabricksCatalog>();
@@ -35,30 +78,46 @@ vector<shared_ptr<CatalogEntry>> DatabricksTableSet::LoadEntries(ClientContext &
 		if (table_comment && !table_comment->empty()) {
 			info.comment = Value(*table_comment);
 		}
-		vector<DatabricksColumn> columns;
-		string column_collision;
+		vector<ListedColumn> listed;
+		auto complete = true;
 		for (; row < result.rows.size() && result.Cell(row, "table_name") == table_name; row++) {
 			auto column_name = result.Cell(row, "column_name");
 			auto type_text = result.Cell(row, "full_data_type");
 			if (!column_name || !type_text) {
+				complete = false;
 				continue;
 			}
-			Identifier identifier(*column_name);
+			ListedColumn column;
+			column.column = {*column_name, *type_text, DatabricksTypes::Parse(*type_text)};
+			column.comment = result.Cell(row, "column_comment").value_or(string());
+			column.nullable = result.Cell(row, "is_nullable") != string("NO");
+			listed.push_back(std::move(column));
+		}
+		if (!complete) {
+			auto described = DescribeColumns(context, dbx_catalog, schema_name, table_name);
+			if (!described.empty()) {
+				listed = std::move(described);
+			}
+		}
+		vector<DatabricksColumn> columns;
+		string column_collision;
+		for (auto &column : listed) {
+			auto &column_name = column.column.name;
+			Identifier identifier(column_name);
 			if (info.columns.ColumnExists(identifier)) {
 				auto &previous = info.columns.GetColumn(identifier).Name().GetIdentifierName();
-				column_collision = "\"" + previous + "\" and \"" + *column_name + "\"";
+				column_collision = "\"" + previous + "\" and \"" + column_name + "\"";
 				continue;
 			}
-			ColumnDefinition column(identifier, DatabricksTypes::Parse(*type_text));
-			auto column_comment = result.Cell(row, "column_comment");
-			if (column_comment && !column_comment->empty()) {
-				column.SetComment(Value(*column_comment));
+			ColumnDefinition definition(identifier, column.column.type);
+			if (!column.comment.empty()) {
+				definition.SetComment(Value(column.comment));
 			}
-			if (result.Cell(row, "is_nullable") == string("NO")) {
+			if (!column.nullable) {
 				info.constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(columns.size())));
 			}
-			columns.push_back({*column_name, *type_text, column.Type()});
-			info.columns.AddColumn(std::move(column));
+			info.columns.AddColumn(std::move(definition));
+			columns.push_back(std::move(column.column));
 		}
 		entries.push_back(make_shared_ptr<DatabricksTableEntry>(catalog, schema, info, std::move(columns),
 		                                                        std::move(column_collision)));
