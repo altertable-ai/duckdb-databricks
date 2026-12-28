@@ -124,8 +124,20 @@ class ServerState:
         self.seen_429 = set()
         self.seen_503 = set()
         self.seen_401 = set()
-        self.schemas = {"sales", "default", "information_schema"}
-        self.tables = {}
+        self.schemas = {"sales", "default", "information_schema", "views"}
+        # Views whose columns information_schema.columns omits ("none") or lists without a type ("untyped"),
+        # as Unity Catalog does for a view with a VOID column. DESCRIBE TABLE still returns them.
+        void_columns = [("id", "INT", "YES", None), ("always_null", "VOID", "YES", None)]
+        self.tables = {
+            ("views", "void_repro"): {"columns": void_columns, "rows": [{"id": 1}], "listing": "none"},
+            ("views", "untyped_repro"): {"columns": void_columns, "rows": [{"id": 1}], "listing": "untyped"},
+            # DESCRIBE TABLE does not quote field names, so this type cannot be parsed
+            ("views", "unparsable_repro"): {
+                "columns": [("s", "STRUCT<first name:STRING>", "YES", None), ("always_null", "VOID", "YES", None)],
+                "rows": [],
+                "listing": "none",
+            },
+        }
 
     def base(self):
         return f"http://{HOST}:{self.port}"
