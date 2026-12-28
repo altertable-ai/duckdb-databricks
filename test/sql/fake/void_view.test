@@ -38,3 +38,16 @@ query II
 SELECT * FROM v.untyped_repro;
 ----
 1	NULL
+
+# A view whose described types cannot be parsed keeps no columns; the queries above show the rest of the schema loads
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'v' AND table_name = 'unparsable_repro';
+----
+0
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'v' ORDER BY table_name;
+----
+unparsable_repro
+untyped_repro
+void_repro

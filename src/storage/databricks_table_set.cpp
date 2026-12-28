@@ -33,37 +33,35 @@ static void DescribeColumns(ClientContext &context, DatabricksCatalog &dbx_catal
                             const string &schema_name, TableDefinition &definition) {
 	auto session = dbx_catalog.GetSession();
 	auto sql = "DESCRIBE TABLE " + DatabricksQualifiedName(catalog_name, schema_name, definition.name);
-	DatabricksStatementResult rows;
 	try {
-		rows = session->Execute(context, DatabricksStatementMode::SMALL, sql, catalog_name, schema_name, {});
+		auto rows = session->Execute(context, DatabricksStatementMode::SMALL, sql, catalog_name, schema_name, {});
+		vector<DatabricksColumn> columns;
+		for (idx_t row = 0; row < rows.rows.size(); row++) {
+			auto column_name = session->Cell(rows, row, "col_name");
+			if (!column_name || column_name->empty() || (*column_name)[0] == '#') {
+				break;
+			}
+			auto type_text = session->Cell(rows, row, "data_type");
+			if (!type_text) {
+				continue;
+			}
+			DatabricksColumn column;
+			column.name = *column_name;
+			column.type_text = *type_text;
+			column.type = DatabricksTypes::Parse(column.type_text);
+			auto comment = session->Cell(rows, row, "comment");
+			if (comment) {
+				column.comment = *comment;
+			}
+			columns.push_back(std::move(column));
+		}
+		if (!columns.empty()) {
+			definition.columns = std::move(columns);
+		}
 	} catch (const InterruptException &) {
 		throw;
 	} catch (const std::exception &) {
-		// One table that cannot be described must not fail the whole schema; it keeps what was listed
-		return;
-	}
-	vector<DatabricksColumn> columns;
-	for (idx_t row = 0; row < rows.rows.size(); row++) {
-		auto column_name = session->Cell(rows, row, "col_name");
-		if (!column_name || column_name->empty() || (*column_name)[0] == '#') {
-			break;
-		}
-		auto type_text = session->Cell(rows, row, "data_type");
-		if (!type_text) {
-			continue;
-		}
-		DatabricksColumn column;
-		column.name = *column_name;
-		column.type_text = *type_text;
-		column.type = DatabricksTypes::Parse(column.type_text);
-		auto comment = session->Cell(rows, row, "comment");
-		if (comment) {
-			column.comment = *comment;
-		}
-		columns.push_back(std::move(column));
-	}
-	if (!columns.empty()) {
-		definition.columns = std::move(columns);
+		// One table that cannot be described or parsed must not fail the whole schema; it keeps what was listed
 	}
 }
 

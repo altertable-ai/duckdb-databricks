@@ -131,6 +131,12 @@ class ServerState:
         self.tables = {
             ("views", "void_repro"): {"columns": void_columns, "rows": [{"id": 1}], "listing": "none"},
             ("views", "untyped_repro"): {"columns": void_columns, "rows": [{"id": 1}], "listing": "untyped"},
+            # DESCRIBE TABLE does not quote field names, so this type cannot be parsed
+            ("views", "unparsable_repro"): {
+                "columns": [("s", "STRUCT<first name:STRING>", "YES", None), ("always_null", "VOID", "YES", None)],
+                "rows": [],
+                "listing": "none",
+            },
         }
 
     def base(self):
