@@ -1,0 +1,95 @@
+# name: test/sql/fake/hostile_server.test
+# description: a server cannot point the extension at other services or files
+# group: [fake]
+
+require-env FAKE_DATABRICKS_PORT
+
+require-env FAKE_DATABRICKS_TLS_PORT
+
+require-env FAKE_DATABRICKS_CA
+
+require databricks
+
+set ignore_error_messages __no_such_error__
+
+statement ok
+CREATE SECRET dbx (TYPE databricks, HOST 'http://127.0.0.1:${FAKE_DATABRICKS_PORT}', WAREHOUSE_ID 'wh', TOKEN 'pat');
+
+statement ok
+ATTACH 'main' AS db (TYPE databricks, SECRET dbx, SCHEMA 'sales');
+
+# The error is about the redirect, not from the service it leads to
+statement error
+SELECT * FROM databricks_query('db', 'SELECT 1 AS n /* __moved__ */');
+----
+submit failed (HTTP 307)
+
+statement error
+SELECT * FROM databricks_query('db', 'SELECT 1 AS n /* __redirect__ */');
+----
+transport error during chunk download: HTTP 302
+
+statement error
+SELECT * FROM databricks_query('db', 'SELECT 1 AS n /* __file__ */');
+----
+transport error during chunk download: Unsupported protocol
+
+statement error
+SELECT * FROM databricks_query('db', 'SELECT 1 AS n /* __header__ */');
+----
+transport error during chunk download: a request header contains a line break
+
+# The error does not show any part of the response
+statement error
+SELECT * FROM databricks_query('db', 'SELECT 1 AS n /* __text__ */');
+----
+<REGEX>:.*transport error during chunk download: the response is not a valid Arrow stream\s*
+
+# A host that uses https cannot return http links
+statement ok
+SET dbx_ca_cert='${FAKE_DATABRICKS_CA}';
+
+statement ok
+CREATE SECRET tls (TYPE databricks, HOST 'https://127.0.0.1:${FAKE_DATABRICKS_TLS_PORT}', WAREHOUSE_ID 'wh', TOKEN 'pat');
+
+statement ok
+ATTACH 'main' AS tls_db (TYPE databricks, SECRET tls, SCHEMA 'sales');
+
+query I
+SELECT count(*) FROM tls_db.orders;
+----
+3
+
+statement error
+SELECT * FROM databricks_query('tls_db', 'SELECT 1 AS n /* __http__ */');
+----
+transport error during chunk download: Unsupported protocol
+
+# The setting also applies to databases that are already attached
+statement ok
+SET dbx_public_addresses_only=true;
+
+statement error
+SELECT * FROM databricks_query('db', 'SELECT 1 AS n');
+----
+transport error during submit: the server does not have a public address
+
+# Public addresses are allowed, and not reached through the proxy, which is at a loopback address. Nothing answers at
+# these, which are reserved for documentation.
+statement ok
+SET dbx_http_retries=0;
+
+statement ok
+SET dbx_http_timeout_ms=1000;
+
+foreach host 192.0.2.1 [2001:db8::1]
+
+statement ok
+CREATE OR REPLACE SECRET public (TYPE databricks, HOST 'http://${host}', WAREHOUSE_ID 'wh', TOKEN 'pat');
+
+statement error
+ATTACH 'main' AS public_db (TYPE databricks, SECRET public);
+----
+<REGEX>:.*transport error during submit: (Timeout was reached|Could not connect to server|Couldn't connect to server)\s*
+
+endloop

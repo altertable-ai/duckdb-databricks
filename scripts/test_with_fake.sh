@@ -28,7 +28,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"${PYTHON}" "${ROOT}/scripts/fake_databricks/server.py" >"${TMP}/port" 2>"${TMP}/server.log" &
+# The certificate signs itself, so it is also the CA bundle
+CERTIFICATE="${TMP}/certificate.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" \
+	-keyout "${TMP}/key.pem" -out "${CERTIFICATE}" 2>/dev/null
+cat "${CERTIFICATE}" "${TMP}/key.pem" >"${TMP}/server.pem"
+
+"${PYTHON}" "${ROOT}/scripts/fake_databricks/server.py" "${TMP}/server.pem" >"${TMP}/port" 2>"${TMP}/server.log" &
 SERVER_PID=$!
 for _ in $(seq 1 50); do
 	if [[ -s "${TMP}/port" ]]; then
@@ -41,13 +47,17 @@ for _ in $(seq 1 50); do
 	fi
 	sleep 0.1
 done
-PORT="$(head -n 1 "${TMP}/port" | tr -d '[:space:]')"
-if [[ -z "${PORT}" ]]; then
-	echo "ERROR: fake Databricks server did not report a port" >&2
+read -r PORT TLS_PORT <"${TMP}/port" || true
+if [[ -z "${PORT:-}" || -z "${TLS_PORT:-}" ]]; then
+	echo "ERROR: fake Databricks server did not report its ports" >&2
 	cat "${TMP}/server.log" >&2
 	exit 1
 fi
 export FAKE_DATABRICKS_PORT="${PORT}"
+export FAKE_DATABRICKS_TLS_PORT="${TLS_PORT}"
+export FAKE_DATABRICKS_CA="${CERTIFICATE}"
+# Only for hostile_server.test, which checks when the proxy is ignored
+export http_proxy="http://127.0.0.1:${PORT}" no_proxy="127.0.0.1"
 
 OUTPUT="${TMP}/output"
 set +e

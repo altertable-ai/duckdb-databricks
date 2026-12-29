@@ -46,6 +46,8 @@ CALL databricks_clear_cache();
 Cannot write to a read-only Databricks database
 ```
 
+On a `READ_ONLY` database, `databricks_query` puts the statement in parentheses, so the warehouse rejects everything but queries with a syntax error. `SHOW`, `DESCRIBE`, `EXPLAIN`, and `LIST` are sent as they are. A semicolon is only accepted at the end. This protects the tables. It does not limit what the functions called by a query do, so give the credentials of a read-only database read-only grants.
+
 `databricks_clear_cache` clears every attached Databricks database.
 
 Schema, table, and column metadata is cached on the attached database until `databricks_execute`, `databricks_clear_cache`, or a DDL statement clears it.
@@ -69,11 +71,18 @@ Filters, `LIMIT`, and `ORDER BY ... LIMIT` are sent to the warehouse when `dbx_f
 | `dbx_http_retries`               | `5`        | Retries for HTTP 429, 503, and connection errors                                 |
 | `dbx_statement_timeout_ms`       | `0`        | Cancel a statement that is still running after this many milliseconds. `0` waits |
 | `dbx_ca_cert`                    | `system`   | PEM bundle to trust                                                              |
+| `dbx_public_addresses_only`      | `false`    | Refuse connections to addresses that are not public                              |
 | `dbx_debug_show_queries`         | `false`    | Print each statement text and id                                                 |
 
 A statement whose connection fails after it was sent is not sent again, because the warehouse may have run it. A canceled query also cancels its statement in the warehouse.
 
 Secrets redact `TOKEN` and `CLIENT_SECRET`. Errors name the HTTP step (`auth`, `submit`, `poll`, `chunk download`) and do not include authorization headers or the query string of a presigned URL.
+
+## Requests
+
+The extension only sends `http` and `https` requests, and it does not follow redirects. When `HOST` uses `https`, the download links that the warehouse returns must use `https` too.
+
+If you run queries from people you do not trust, run `SET dbx_public_addresses_only = true` before `ATTACH`, and then `SET lock_configuration = true`. The first setting applies to every connection of the DuckDB instance. Without it, someone who chooses `HOST` can run a server there that makes DuckDB send requests to your internal network. The setting refuses connections to loopback, link-local, private, and cloud metadata addresses, for `HOST` and for download links. The check uses the address of the connection itself, so DNS names cannot get around it. The setting also ignores the proxy environment variables. It is off by default because workspaces behind a private link have private addresses.
 
 ## Tests
 

@@ -222,6 +222,7 @@ vector<string> DatabricksSession::DownloadChunk(ClientContext &context, const Da
 			request.method = "GET";
 			request.url = link.url;
 			request.headers = link.headers;
+			request.https_only = StringUtil::StartsWith(config.base_url, "https://");
 			auto response = DatabricksHttp::Send(context, request);
 			if (response.status == 403 && !refreshed) {
 				break;

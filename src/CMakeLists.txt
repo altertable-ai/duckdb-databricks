@@ -2,6 +2,7 @@ add_subdirectory(storage)
 
 add_library(
   databricks_ext OBJECT
+  databricks_address.cpp
   databricks_arrow.cpp
   databricks_auth.cpp
   databricks_config.cpp

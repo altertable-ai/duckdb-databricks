@@ -46,6 +46,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "Retries for HTTP 429, 503, and connection errors, except where a statement could run twice",
 	    LogicalType::UBIGINT, Value::UBIGINT(5));
 	config.AddExtensionOption("dbx_ca_cert", "PEM bundle to trust, or 'system'", LogicalType::VARCHAR, Value("system"));
+	config.AddExtensionOption("dbx_public_addresses_only",
+	                          "Refuse connections to loopback, link-local, private, and cloud metadata addresses",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("dbx_debug_show_queries", "Print each statement text and id", LogicalType::BOOLEAN,
 	                          Value::BOOLEAN(false));
 

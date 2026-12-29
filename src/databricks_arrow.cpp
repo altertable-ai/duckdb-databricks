@@ -10,22 +10,24 @@
 
 namespace duckdb {
 
+//! Arrow's own message is left out because it can quote bytes of the response, which may not come from Databricks
+[[noreturn]] static void ThrowInvalidStream() {
+	throw IOException("Databricks transport error during chunk download: the response is not a valid Arrow stream");
+}
+
 vector<DatabricksArrowBatch> DatabricksDecodeArrow(ClientContext &context, string bytes) {
 	auto buffer = arrow::Buffer::FromString(std::move(bytes));
 	auto input = std::make_shared<arrow::io::BufferReader>(buffer);
 	auto opened = arrow::ipc::RecordBatchStreamReader::Open(input);
 	if (!opened.ok()) {
-		throw IOException("Databricks transport error during chunk download: Arrow stream could not be opened: %s",
-		                  opened.status().ToString());
+		ThrowInvalidStream();
 	}
 	auto &reader = *opened;
 	vector<DatabricksArrowBatch> batches;
 	while (true) {
 		std::shared_ptr<arrow::RecordBatch> batch;
-		auto status = reader->ReadNext(&batch);
-		if (!status.ok()) {
-			throw IOException("Databricks transport error during chunk download: Arrow stream could not be read: %s",
-			                  status.ToString());
+		if (!reader->ReadNext(&batch).ok()) {
+			ThrowInvalidStream();
 		}
 		if (!batch) {
 			break;
@@ -36,10 +38,8 @@ vector<DatabricksArrowBatch> DatabricksDecodeArrow(ClientContext &context, strin
 		DatabricksArrowBatch decoded;
 		decoded.array = make_uniq<ArrowArrayWrapper>();
 		ArrowSchemaWrapper schema;
-		auto exported = arrow::ExportRecordBatch(*batch, &decoded.array->arrow_array, &schema.arrow_schema);
-		if (!exported.ok()) {
-			throw IOException("Databricks transport error during chunk download: Arrow export failed: %s",
-			                  exported.ToString());
+		if (!arrow::ExportRecordBatch(*batch, &decoded.array->arrow_array, &schema.arrow_schema).ok()) {
+			ThrowInvalidStream();
 		}
 		ArrowTableFunction::PopulateArrowTableSchema(context, decoded.schema, schema.arrow_schema);
 		batches.push_back(std::move(decoded));
