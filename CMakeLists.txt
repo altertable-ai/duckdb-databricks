@@ -19,6 +19,15 @@ set(DATABRICKS_LINK_LIBS
     "$<IF:$<BOOL:${ARROW_BUILD_STATIC}>,Arrow::arrow_static,Arrow::arrow_shared>"
 )
 
+# For hosts that run untrusted queries: the server that HOST names, and the
+# download links it returns, could otherwise point at internal services.
+# Private-link workspaces have private addresses, so this is off by default.
+option(DUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY
+       "Refuse connections to addresses that are not public" OFF)
+if(DUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY)
+  add_compile_definitions(DUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY)
+endif()
+
 include_directories(src/include)
 add_subdirectory(src)
 

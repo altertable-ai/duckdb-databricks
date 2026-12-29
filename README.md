@@ -46,6 +46,8 @@ CALL databricks_clear_cache();
 Cannot write to a read-only Databricks database
 ```
 
+On a `READ_ONLY` database, `databricks_query` accepts one statement that starts with `SELECT`, `WITH`, `FROM`, `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `EXPLAIN`, or `LIST`, and that does not contain `INSERT`, `UPDATE`, `DELETE`, or `MERGE` as a word. Write a column with one of those names in backticks. A statement is also rejected when its text can be read in more than one way: a comment inside a comment, a line comment that ends with a backslash, or `$`, `://`, or a character that is not ASCII outside strings, backticks, and comments. This check protects the tables. It does not limit what the functions called by a query do, so give the credentials of a read-only database read-only grants.
+
 `databricks_clear_cache` clears every attached Databricks database.
 
 Schema, table, and column metadata is cached on the attached database until `databricks_execute`, `databricks_clear_cache`, or a DDL statement clears it.
@@ -75,10 +77,18 @@ A statement whose connection fails after it was sent is not sent again, because 
 
 Secrets redact `TOKEN` and `CLIENT_SECRET`. Errors name the HTTP step (`auth`, `submit`, `poll`, `chunk download`) and do not include authorization headers or the query string of a presigned URL.
 
+## Requests
+
+The extension only sends `http` and `https` requests, and it does not follow redirects. When `HOST` uses `https`, the download links that the warehouse returns must use `https` too.
+
+If you run queries from people you do not trust, build with the CMake option `DUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY`. Otherwise someone who chooses `HOST` can run a server there that makes DuckDB send requests to your internal network. The option refuses connections to loopback, link-local, private, and cloud metadata addresses, for `HOST` and for download links. The check uses the address of the connection itself, so DNS names cannot get around it. The option also ignores the proxy environment variables. It is off by default because workspaces behind a private link have private addresses.
+
 ## Tests
 
 `make test` runs the sqllogictests that do not need a server.
 
 `make test-fake` starts `scripts/fake_databricks/server.py` and runs `test/sql/fake`. The server needs `pyarrow`.
+
+`make test-public-addresses` runs `test/sql/public_addresses`. It needs a build made with `make release EXT_FLAGS=-DDUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY=ON`.
 
 `make smoke` runs `scripts/test_with_databricks.sh`. Set `DATABRICKS_HOST`, `DATABRICKS_WAREHOUSE_ID`, `DATABRICKS_TEST_CATALOG`, and `DATABRICKS_TOKEN` (or `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET`). The script creates `duckdb_test_<run id>` in that catalog and drops it afterwards.

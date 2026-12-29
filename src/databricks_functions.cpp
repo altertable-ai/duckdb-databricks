@@ -1,5 +1,6 @@
 #include "databricks_functions.hpp"
 
+#include "databricks_read_statement.hpp"
 #include "databricks_scanner.hpp"
 #include "databricks_types.hpp"
 #include "duckdb/common/exception.hpp"
@@ -30,9 +31,14 @@ unique_ptr<FunctionData> QueryBind(ClientContext &context, TableFunctionBindInpu
 	CheckStatementArguments(context, input, "databricks_query");
 	auto &catalog =
 	    DatabricksCatalog::GetAttachedDatabase(context, StringValue::Get(input.inputs[0]), "databricks_query");
+	auto &sql = StringValue::Get(input.inputs[1]);
+	if (catalog.GetAttached().IsReadOnly() && !DatabricksIsReadStatement(sql)) {
+		throw InvalidInputException(
+		    "Cannot write to a read-only Databricks database: databricks_query only accepts statements that read");
+	}
 	auto result = make_uniq<DatabricksScanBindData>();
 	result->session = catalog.GetSession();
-	result->query = StringValue::Get(input.inputs[1]);
+	result->query = sql;
 	// The statement has to run to know its columns. Rebinding runs it again for each EXECUTE of a prepared query.
 	input.binder->SetAlwaysRequireRebind();
 	result->result =

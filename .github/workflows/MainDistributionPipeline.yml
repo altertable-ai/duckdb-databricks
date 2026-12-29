@@ -97,3 +97,8 @@ jobs:
         run: make test
       - name: Test fake
         run: make test-fake
+      # Last, because it changes the build. Only the extension is compiled again.
+      - name: Build for public addresses only
+        run: make release EXT_FLAGS=-DDUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY=ON
+      - name: Test public addresses only
+        run: make test-public-addresses

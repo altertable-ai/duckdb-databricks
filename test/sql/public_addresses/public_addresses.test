@@ -1,0 +1,41 @@
+# name: test/sql/public_addresses/public_addresses.test
+# description: a build with DUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY only connects to public addresses
+# group: [public_addresses]
+
+require-env DATABRICKS_PUBLIC_ADDRESSES_ONLY
+
+require databricks
+
+set ignore_error_messages __no_such_error__
+
+statement ok
+SET dbx_http_retries=0;
+
+statement ok
+SET dbx_http_timeout_ms=1000;
+
+foreach host 127.0.0.1 2130706433 localhost 0.0.0.0 10.1.2.3 100.100.100.200 168.63.129.16 169.254.169.254 172.31.255.255 192.168.1.1 [::1] [::] [::ffff:169.254.169.254] [64:ff9b::a9fe:a9fe] [fd00:ec2::254] [fe80::1] [2002:7f00:1::]
+
+statement ok
+CREATE OR REPLACE SECRET dbx (TYPE databricks, HOST 'http://${host}', WAREHOUSE_ID 'wh', TOKEN 'pat');
+
+statement error
+ATTACH 'main' AS db (TYPE databricks, SECRET dbx);
+----
+transport error during submit: the server does not have a public address
+
+endloop
+
+# Addresses reserved for documentation, where nothing answers. The connection is attempted, and not through the proxy
+# from the environment, which has a loopback address.
+foreach host 192.0.2.1 [2001:db8::1]
+
+statement ok
+CREATE OR REPLACE SECRET dbx (TYPE databricks, HOST 'http://${host}', WAREHOUSE_ID 'wh', TOKEN 'pat');
+
+statement error
+ATTACH 'main' AS db (TYPE databricks, SECRET dbx);
+----
+<REGEX>:.*transport error during submit: (Timeout was reached|Could not connect to server|Couldn't connect to server)\s*
+
+endloop

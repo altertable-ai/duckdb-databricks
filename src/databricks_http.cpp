@@ -1,5 +1,6 @@
 #include "databricks_http.hpp"
 
+#include "databricks_address.hpp"
 #include "databricks_json.hpp"
 #include "databricks_utils.hpp"
 #include "duckdb/common/exception.hpp"
@@ -14,6 +15,12 @@
 namespace duckdb {
 
 namespace {
+
+#ifdef DUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY
+constexpr bool PUBLIC_ADDRESSES_ONLY = true;
+#else
+constexpr bool PUBLIC_ADDRESSES_ONLY = false;
+#endif
 
 //! One handle per thread. It pools the connections to every host that thread talks to.
 CURL *ThreadHandle() {
@@ -48,6 +55,15 @@ int AbortWhenInterrupted(void *clientp, curl_off_t, curl_off_t, curl_off_t, curl
 	} catch (const InterruptException &) {
 		return 1;
 	}
+}
+
+//! curl calls this with the address it is about to connect to, so a DNS name cannot hide where it leads
+curl_socket_t OpenPublicSocket(void *refused, curlsocktype, curl_sockaddr *address) {
+	if (!DatabricksIsPublicAddress(address->addr)) {
+		*static_cast<bool *>(refused) = true;
+		return CURL_SOCKET_BAD;
+	}
+	return socket(address->family, address->socktype, address->protocol);
 }
 
 bool ShouldRetry(CURLcode code, bool idempotent) {
@@ -109,8 +125,18 @@ DatabricksHttpResponse DatabricksHttp::Send(ClientContext &context, const Databr
 		curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, static_cast<long>(timeout_ms));
 		curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
 		curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
-		curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
-		curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 5L);
+		// The server chooses redirect targets and chunk links, so neither may reach other protocols or services
+		curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+		if (curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, request.https_only ? "https" : "http,https") != CURLE_OK) {
+			throw IOException("Databricks transport error during %s: curl cannot restrict protocols", request.step);
+		}
+		auto refused = false;
+		if (PUBLIC_ADDRESSES_ONLY) {
+			curl_easy_setopt(easy, CURLOPT_OPENSOCKETFUNCTION, OpenPublicSocket);
+			curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, &refused);
+			// A proxy from the environment would connect in our place, to an address we do not see
+			curl_easy_setopt(easy, CURLOPT_PROXY, "");
+		}
 		curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
 		curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
 		// curl silently resends any request when a reused connection turns out to be closed
@@ -130,6 +156,10 @@ DatabricksHttpResponse DatabricksHttp::Send(ClientContext &context, const Databr
 		}
 		std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
 		for (auto &header : request.headers) {
+			if (header.find_first_of("\r\n") != string::npos) {
+				throw IOException("Databricks transport error during %s: a request header contains a line break",
+				                  request.step);
+			}
 			headers.reset(curl_slist_append(headers.release(), header.c_str()));
 		}
 		curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers.get());
@@ -138,6 +168,10 @@ DatabricksHttpResponse DatabricksHttp::Send(ClientContext &context, const Databr
 		if (code == CURLE_ABORTED_BY_CALLBACK) {
 			context.BlockingInterruptCheck();
 			throw InterruptException();
+		}
+		if (code != CURLE_OK && refused) {
+			throw IOException("Databricks transport error during %s: the server does not have a public address",
+			                  request.step);
 		}
 		bool retry;
 		if (code == CURLE_OK) {

@@ -19,6 +19,8 @@ struct DatabricksHttpRequest {
 	//! cannot have acted on it.
 	bool idempotent = true;
 	bool allow_interrupt = true;
+	//! Refuse http:// URLs. No other scheme than http and https is ever allowed.
+	bool https_only = false;
 };
 
 struct DatabricksHttpResponse {
@@ -31,7 +33,8 @@ struct DatabricksHttpResponse {
 };
 
 struct DatabricksHttp {
-	//! Retries 429, 503, and transport failures. Throws when no response arrives.
+	//! Retries 429, 503, and transport failures. Throws when no response arrives. Returns redirects without following
+	//! them.
 	static DatabricksHttpResponse Send(ClientContext &context, const DatabricksHttpRequest &request);
 	//! Throws InterruptException when the query is canceled meanwhile, unless allow_interrupt is false
 	static void Sleep(ClientContext &context, idx_t delay_ms, bool allow_interrupt = true);

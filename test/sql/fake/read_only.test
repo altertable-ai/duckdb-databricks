@@ -1,0 +1,119 @@
+# name: test/sql/fake/read_only.test
+# description: databricks_query only reads on a read-only database
+# group: [fake]
+
+require-env FAKE_DATABRICKS_PORT
+
+require databricks
+
+set ignore_error_messages __no_such_error__
+
+statement ok
+CREATE SECRET dbx (TYPE databricks, HOST 'http://127.0.0.1:${FAKE_DATABRICKS_PORT}', WAREHOUSE_ID 'wh', TOKEN 'pat');
+
+statement ok
+ATTACH 'main' AS db (TYPE databricks, SECRET dbx, SCHEMA 'sales');
+
+statement ok
+ATTACH 'main' AS ro (TYPE databricks, SECRET dbx, SCHEMA 'sales', READ_ONLY);
+
+query I
+SELECT n FROM databricks_query('ro', 'SELECT count(*) AS n FROM `main`.`sales`.`orders`;');
+----
+3
+
+query I
+SELECT n FROM databricks_query('ro', 'with s as (select 1 as n) select n from s');
+----
+1
+
+# Words in comments, hints, strings, and quoted names are not keywords
+query I
+SELECT n FROM databricks_query('ro', e'-- DELETE\n/* an UPDATE; */ SELECT /*+ MERGE(orders) */ \'a\\\'; INSERT\' AS n');
+----
+a'; INSERT
+
+query I
+SELECT "delete" FROM databricks_query('ro', 'SELECT 1 AS `delete`');
+----
+1
+
+statement error
+SELECT * FROM databricks_query('ro', 'DROP TABLE ro_write');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', '/* SELECT */ DELETE FROM ro_write');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'EXECUTE IMMEDIATE ''DROP TABLE ro_write''');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'BEGIN DROP TABLE ro_write; END');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'SELECT 1; DROP TABLE ro_write');
+----
+Cannot write to a read-only Databricks database
+
+# Writes that start like a read
+statement error
+SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT 1) INSERT INTO ro_write SELECT * FROM s');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'FROM s insert into ro_write SELECT *');
+----
+Cannot write to a read-only Databricks database
+
+# Writes behind text that is easy to split wrongly: a raw string, a string in a hint, a comment that continues on the
+# next line, a comment in a comment, a Unicode space, and a path
+statement error
+SELECT * FROM databricks_query('ro', e'WITH s AS (SELECT r\'\\\') INSERT INTO ro_write SELECT 1 --\'');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT /*+ h('' */ '') */ 1) INSERT INTO ro_write SELECT 1 --''');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', e'WITH s AS (SELECT 1) -- \\\n \'\nINSERT INTO ro_write SELECT 1 --\'');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT 1) /* /* */ '' */ INSERT INTO ro_write SELECT 1 --''');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT 1)' || chr(160) || 'INSERT' || chr(160) || 'INTO ro_write SELECT 1');
+----
+Cannot write to a read-only Databricks database
+
+statement error
+SELECT * FROM databricks_query('ro', 'FROM s3://a--b INSERT INTO ro_write SELECT 1');
+----
+Cannot write to a read-only Databricks database
+
+# None of them reached the warehouse
+query I
+SELECT count(*) FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'ro_write');
+----
+0
+
+# A database that is not read-only still accepts them
+statement error
+SELECT * FROM databricks_query('db', 'DROP TABLE ro_write');
+----
+no such table
