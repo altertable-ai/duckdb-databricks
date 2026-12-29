@@ -11,7 +11,6 @@ add_library(
   databricks_functions.cpp
   databricks_http.cpp
   databricks_literal.cpp
-  databricks_read_statement.cpp
   databricks_scanner.cpp
   databricks_secrets.cpp
   databricks_statement.cpp

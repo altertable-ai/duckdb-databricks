@@ -16,14 +16,9 @@ namespace duckdb {
 
 namespace {
 
-#ifdef DUCKDB_DATABRICKS_PUBLIC_ADDRESSES_ONLY
-constexpr bool PUBLIC_ADDRESSES_ONLY = true;
-#else
-constexpr bool PUBLIC_ADDRESSES_ONLY = false;
-#endif
-
-//! One handle per thread. It pools the connections to every host that thread talks to.
-CURL *ThreadHandle() {
+//! Each thread has a handle that pools the connections to every host it talks to. Requests that may only use public
+//! addresses have their own, because the address of a pooled connection is not checked again.
+CURL *ThreadHandle(bool public_addresses_only) {
 	struct EasyHandle {
 		EasyHandle() {
 			static std::once_flag once;
@@ -35,7 +30,8 @@ CURL *ThreadHandle() {
 		}
 		CURL *easy;
 	};
-	thread_local EasyHandle handle;
+	thread_local EasyHandle handles[2];
+	auto &handle = handles[public_addresses_only ? 1 : 0];
 	if (!handle.easy) {
 		throw IOException("Databricks transport error during init: curl_easy_init failed");
 	}
@@ -112,11 +108,12 @@ DatabricksHttpResponse DatabricksHttp::Send(ClientContext &context, const Databr
 	auto retries = DatabricksSetting<idx_t>(context, "dbx_http_retries");
 	auto timeout_ms = DatabricksSetting<idx_t>(context, "dbx_http_timeout_ms");
 	auto ca_cert = DatabricksSetting<string>(context, "dbx_ca_cert");
+	auto public_addresses_only = DatabricksSetting<bool>(context, "dbx_public_addresses_only");
 	for (idx_t attempt = 0;; attempt++) {
 		if (request.allow_interrupt) {
 			context.BlockingInterruptCheck();
 		}
-		auto *easy = ThreadHandle();
+		auto *easy = ThreadHandle(public_addresses_only);
 		DatabricksHttpResponse response;
 		curl_easy_setopt(easy, CURLOPT_URL, request.url.c_str());
 		curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, request.method.c_str());
@@ -131,7 +128,7 @@ DatabricksHttpResponse DatabricksHttp::Send(ClientContext &context, const Databr
 			throw IOException("Databricks transport error during %s: curl cannot restrict protocols", request.step);
 		}
 		auto refused = false;
-		if (PUBLIC_ADDRESSES_ONLY) {
+		if (public_addresses_only) {
 			curl_easy_setopt(easy, CURLOPT_OPENSOCKETFUNCTION, OpenPublicSocket);
 			curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, &refused);
 			// A proxy from the environment would connect in our place, to an address we do not see

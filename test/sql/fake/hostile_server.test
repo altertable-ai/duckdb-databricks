@@ -64,3 +64,32 @@ statement error
 SELECT * FROM databricks_query('tls_db', 'SELECT 1 AS n /* __http__ */');
 ----
 transport error during chunk download: Unsupported protocol
+
+# The setting also applies to databases that are already attached
+statement ok
+SET dbx_public_addresses_only=true;
+
+statement error
+SELECT * FROM databricks_query('db', 'SELECT 1 AS n');
+----
+transport error during submit: the server does not have a public address
+
+# Public addresses are allowed, and not reached through the proxy, which is at a loopback address. Nothing answers at
+# these, which are reserved for documentation.
+statement ok
+SET dbx_http_retries=0;
+
+statement ok
+SET dbx_http_timeout_ms=1000;
+
+foreach host 192.0.2.1 [2001:db8::1]
+
+statement ok
+CREATE OR REPLACE SECRET public (TYPE databricks, HOST 'http://${host}', WAREHOUSE_ID 'wh', TOKEN 'pat');
+
+statement error
+ATTACH 'main' AS public_db (TYPE databricks, SECRET public);
+----
+<REGEX>:.*transport error during submit: (Timeout was reached|Could not connect to server|Couldn't connect to server)\s*
+
+endloop

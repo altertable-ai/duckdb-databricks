@@ -77,6 +77,9 @@ class Warehouse:
         if match:
             self.change_schema(*match.groups())
             return [], []
+        if sql.startswith("("):
+            # Only a query can be in parentheses. SQLite accepts them in FROM.
+            sql = f"SELECT * FROM {sql}"
         if sql.startswith("DESCRIBE TABLE"):
             rows = [[column[1], column[2].replace("TEXT ", "").lower(), None] for column in self.table_info(sql)]
             rows += [["", "", ""], ["# Detailed Table Information", "", ""], ["Catalog", "main", ""]]

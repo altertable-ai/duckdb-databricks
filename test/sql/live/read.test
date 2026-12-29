@@ -95,5 +95,24 @@ CALL databricks_execute('ro', 'SELECT 1');
 ----
 read-only
 
+query I
+SELECT n FROM databricks_query('ro', 'WITH s AS (SELECT 1 AS n) SELECT n FROM s -- comment');
+----
+1
+
+statement ok
+SELECT * FROM databricks_query('ro', 'SHOW SCHEMAS;');
+
+# The warehouse only accepts a query in parentheses
+statement error
+SELECT * FROM databricks_query('ro', 'DELETE FROM read_orders');
+----
+PARSE_SYNTAX_ERROR
+
+statement error
+SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT * FROM read_orders) INSERT INTO read_orders SELECT * FROM s');
+----
+PARSE_SYNTAX_ERROR
+
 statement ok
 DROP TABLE db.read_orders;

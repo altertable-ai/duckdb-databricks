@@ -40,15 +40,7 @@ from warehouse import Warehouse
 # Small enough that most results have several chunks
 CHUNK_ROWS = 2
 LINK_HEADER = ("X-Databricks-Test", "1")
-LINK_MARKERS = {
-    "__expired__": "expired",
-    "__403__": "forbidden",
-    "__file__": "file",
-    "__http__": "http",
-    "__redirect__": "redirect",
-    "__text__": "text",
-    "__header__": "header",
-}
+LINK_MARKERS = ("expired", "403", "file", "http", "redirect", "text", "header")
 ARROW_TYPES = {"INT": pa.int32(), "BIGINT": pa.int64(), "DOUBLE": pa.float64(), "STRING": pa.string()}
 
 
@@ -115,7 +107,7 @@ class Statement:
         if self.state != "SUCCEEDED":
             return {"statement_id": self.id, "status": {"state": self.state, "error": self.error}}
         columns = [{"name": name, "type_text": type_text} for name, type_text in self.columns]
-        link = next((link for marker, link in LINK_MARKERS.items() if marker in self.sql), "fresh")
+        link = (self.marker(*LINK_MARKERS) or "fresh").strip("_")
         return {
             "statement_id": self.id,
             "status": {"state": "SUCCEEDED"},
@@ -215,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
             statement.polls_left -= 1
 
     def send_chunk(self, statement, index, link):
-        if link == "forbidden":
+        if link == "403":
             self.send_error_code(403, "FORBIDDEN")
         elif link == "expired" or self.headers.get(LINK_HEADER[0]) != LINK_HEADER[1]:
             self.send_error_code(400, "BAD_LINK")

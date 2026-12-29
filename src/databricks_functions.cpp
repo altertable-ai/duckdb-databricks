@@ -1,9 +1,9 @@
 #include "databricks_functions.hpp"
 
-#include "databricks_read_statement.hpp"
 #include "databricks_scanner.hpp"
 #include "databricks_types.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/settings.hpp"
@@ -26,19 +26,39 @@ void CheckStatementArguments(ClientContext &context, const TableFunctionBindInpu
 	}
 }
 
+//! A statement that the warehouse only runs when it reads. In Databricks SQL, a write can start with WITH or FROM, but
+//! only a query can start with a parenthesis. That leaves the decision to the parser of the warehouse.
+string ReadOnlyStatement(string sql) {
+	while (!sql.empty() && (sql.back() == ';' || StringUtil::CharacterIsSpace(sql.back()))) {
+		sql.pop_back();
+	}
+	if (StringUtil::Contains(sql, ";")) {
+		throw InvalidInputException(
+		    "databricks_query only accepts a semicolon at the end of the statement on a read-only database");
+	}
+	StringUtil::Trim(sql);
+	// These only read, and cannot be in parentheses
+	auto keyword = StringUtil::Upper(sql.substr(0, sql.find_first_of(" \t\r\n")));
+	for (auto read : {"SHOW", "DESCRIBE", "DESC", "EXPLAIN", "LIST"}) {
+		if (keyword == read) {
+			return sql;
+		}
+	}
+	// The line break ends a comment on the last line
+	return "(" + sql + "\n)";
+}
+
 unique_ptr<FunctionData> QueryBind(ClientContext &context, TableFunctionBindInput &input,
                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
 	CheckStatementArguments(context, input, "databricks_query");
 	auto &catalog =
 	    DatabricksCatalog::GetAttachedDatabase(context, StringValue::Get(input.inputs[0]), "databricks_query");
-	auto &sql = StringValue::Get(input.inputs[1]);
-	if (catalog.GetAttached().IsReadOnly() && !DatabricksIsReadStatement(sql)) {
-		throw InvalidInputException(
-		    "Cannot write to a read-only Databricks database: databricks_query only accepts statements that read");
-	}
 	auto result = make_uniq<DatabricksScanBindData>();
 	result->session = catalog.GetSession();
-	result->query = sql;
+	result->query = StringValue::Get(input.inputs[1]);
+	if (catalog.GetAttached().IsReadOnly()) {
+		result->query = ReadOnlyStatement(std::move(result->query));
+	}
 	// The statement has to run to know its columns. Rebinding runs it again for each EXECUTE of a prepared query.
 	input.binder->SetAlwaysRequireRebind();
 	result->result =

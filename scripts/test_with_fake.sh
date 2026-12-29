@@ -56,6 +56,8 @@ fi
 export FAKE_DATABRICKS_PORT="${PORT}"
 export FAKE_DATABRICKS_TLS_PORT="${TLS_PORT}"
 export FAKE_DATABRICKS_CA="${CERTIFICATE}"
+# Only for hostile_server.test, which checks when the proxy is ignored
+export http_proxy="http://127.0.0.1:${PORT}" no_proxy="127.0.0.1"
 
 OUTPUT="${TMP}/output"
 set +e

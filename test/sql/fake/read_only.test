@@ -17,103 +17,65 @@ ATTACH 'main' AS db (TYPE databricks, SECRET dbx, SCHEMA 'sales');
 statement ok
 ATTACH 'main' AS ro (TYPE databricks, SECRET dbx, SCHEMA 'sales', READ_ONLY);
 
+statement ok
+CREATE TABLE db.protected (id INTEGER);
+
 query I
 SELECT n FROM databricks_query('ro', 'SELECT count(*) AS n FROM `main`.`sales`.`orders`;');
 ----
 3
 
 query I
-SELECT n FROM databricks_query('ro', 'with s as (select 1 as n) select n from s');
+SELECT n FROM databricks_query('ro', 'WITH s AS (SELECT 1 AS n) SELECT n FROM s -- comment');
 ----
 1
 
-# Words in comments, hints, strings, and quoted names are not keywords
+# Not a query, but it only reads
 query I
-SELECT n FROM databricks_query('ro', e'-- DELETE\n/* an UPDATE; */ SELECT /*+ MERGE(orders) */ \'a\\\'; INSERT\' AS n');
+SELECT count(*) > 0 FROM databricks_query('ro', 'DESCRIBE TABLE `main`.`sales`.`orders`') WHERE col_name = 'region';
 ----
-a'; INSERT
+true
+
+statement error
+SELECT * FROM databricks_query('ro', 'DROP TABLE `main`.`sales`.`protected`');
+----
+syntax error
+
+statement error
+SELECT * FROM databricks_query('ro', 'INSERT INTO `main`.`sales`.`protected` VALUES (1)');
+----
+syntax error
+
+# Writes can start like a query
+statement error
+SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT 1 AS id) INSERT INTO `main`.`sales`.`protected` SELECT id FROM s');
+----
+syntax error
+
+# Closing the parenthesis early does not help
+statement error
+SELECT * FROM databricks_query('ro', 'SELECT 1) INSERT INTO `main`.`sales`.`protected` (SELECT 1');
+----
+syntax error
+
+statement error
+SELECT * FROM databricks_query('ro', 'SELECT 1); DROP TABLE `main`.`sales`.`protected`; (SELECT 1');
+----
+semicolon
 
 query I
-SELECT "delete" FROM databricks_query('ro', 'SELECT 1 AS `delete`');
-----
-1
-
-statement error
-SELECT * FROM databricks_query('ro', 'DROP TABLE ro_write');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', '/* SELECT */ DELETE FROM ro_write');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'EXECUTE IMMEDIATE ''DROP TABLE ro_write''');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'BEGIN DROP TABLE ro_write; END');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'SELECT 1; DROP TABLE ro_write');
-----
-Cannot write to a read-only Databricks database
-
-# Writes that start like a read
-statement error
-SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT 1) INSERT INTO ro_write SELECT * FROM s');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'FROM s insert into ro_write SELECT *');
-----
-Cannot write to a read-only Databricks database
-
-# Writes behind text that is easy to split wrongly: a raw string, a string in a hint, a comment that continues on the
-# next line, a comment in a comment, a Unicode space, and a path
-statement error
-SELECT * FROM databricks_query('ro', e'WITH s AS (SELECT r\'\\\') INSERT INTO ro_write SELECT 1 --\'');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT /*+ h('' */ '') */ 1) INSERT INTO ro_write SELECT 1 --''');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', e'WITH s AS (SELECT 1) -- \\\n \'\nINSERT INTO ro_write SELECT 1 --\'');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT 1) /* /* */ '' */ INSERT INTO ro_write SELECT 1 --''');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'WITH s AS (SELECT 1)' || chr(160) || 'INSERT' || chr(160) || 'INTO ro_write SELECT 1');
-----
-Cannot write to a read-only Databricks database
-
-statement error
-SELECT * FROM databricks_query('ro', 'FROM s3://a--b INSERT INTO ro_write SELECT 1');
-----
-Cannot write to a read-only Databricks database
-
-# None of them reached the warehouse
-query I
-SELECT count(*) FROM databricks_query('db', 'SELECT statement FROM recorded') WHERE contains(statement, 'ro_write');
+SELECT count(*) FROM db.protected;
 ----
 0
 
-# A database that is not read-only still accepts them
-statement error
-SELECT * FROM databricks_query('db', 'DROP TABLE ro_write');
+# The same statement runs on a database that is not read-only
+statement ok
+SELECT * FROM databricks_query('db', 'INSERT INTO `main`.`sales`.`protected` VALUES (1)');
+
+query I
+SELECT count(*) > 0 FROM db.protected;
 ----
-no such table
+true
+
+statement ok
+DROP TABLE db.protected;
